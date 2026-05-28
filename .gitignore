@@ -1,0 +1,39 @@
+# macOS
+.DS_Store
+
+# Unity generated
+Library/
+Temp/
+Obj/
+Build/
+Builds/
+Logs/
+UserSettings/
+*.csproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.unityproj
+*.booproj
+
+# Unity3D generated meta files
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+
+# Unity3D generated file on crash reports
+sysinfo.txt
+
+# Builds
+*.apk
+*.aab
+*.unitypackage
+*.app
+
+# Crashlytics
+crashlytics-build.properties
+
+# Local MediaSFU validation credentials
+.mediasfu*.env
+mediasfu*_creds.txt
