@@ -131,6 +131,8 @@ Capability values are platform-specific. The managed helper uses them to surface
 
 Remote video rendering uses BGRA frame copies into a Unity-owned buffer.
 
+Frame copy is an optional platform capability during the preview period. The packaged Windows bridge exposes `MediaSfuUnityCopyRemoteVideoFrame`; the packaged Android bridge does not yet expose it. A target without that export can still use supported signaling and media operations, but must not attach `MediaSfuNativePluginRemoteVideoView` until it supplies an equivalent frame-copy implementation.
+
 `getRemoteVideoFrameInfo` result:
 
 ```json

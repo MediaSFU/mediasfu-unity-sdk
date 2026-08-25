@@ -278,6 +278,11 @@ namespace MediaSFU.Unity.Samples
             await RunLeaveRoomAsync();
         }
 
+        public async void LeaveRoomWithoutEndingFromInspector()
+        {
+            await RunLeaveRoomWithoutEndingAsync();
+        }
+
         public async void MuteMicrophoneFromInspector()
         {
             await RunSetMicrophoneEnabledAsync(false);
@@ -493,6 +498,14 @@ namespace MediaSFU.Unity.Samples
             EnsureClient();
             var result = await client.LeaveRoomAsync();
             HandleBoolResult("LeaveRoom", result);
+            return result;
+        }
+
+        public async Task<MediaSfuOperationResult<bool>> RunLeaveRoomWithoutEndingAsync()
+        {
+            EnsureClient();
+            var result = await client.LeaveRoomAsync(endRoomOnHostExit: false);
+            HandleBoolResult("LeaveRoomWithoutEnding", result);
             return result;
         }
 

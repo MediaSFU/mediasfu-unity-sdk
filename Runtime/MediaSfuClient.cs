@@ -280,7 +280,17 @@ namespace MediaSFU.Unity
             }
         }
 
-        public async Task<MediaSfuOperationResult<bool>> LeaveRoomAsync(CancellationToken cancellationToken = default)
+        public Task<MediaSfuOperationResult<bool>> LeaveRoomAsync(CancellationToken cancellationToken = default)
+        {
+            return LeaveRoomAsync(endRoomOnHostExit: true, cancellationToken);
+        }
+
+        /// <summary>
+        /// Leaves the room. Hosts can pass false to keep the room active for other participants and rejoin later.
+        /// </summary>
+        public async Task<MediaSfuOperationResult<bool>> LeaveRoomAsync(
+            bool endRoomOnHostExit,
+            CancellationToken cancellationToken = default)
         {
             EnsureNotDisposed();
 
@@ -301,7 +311,8 @@ namespace MediaSFU.Unity
                                 {
                                     ["member"] = _lastLocalUserName,
                                     ["roomName"] = currentRoom.RoomName,
-                                    ["ban"] = false
+                                    ["ban"] = false,
+                                    ["endRoomOnHostExit"] = endRoomOnHostExit
                                 },
                                 cancellationToken)
                             .ConfigureAwait(false);
@@ -360,7 +371,8 @@ namespace MediaSFU.Unity
                         {
                             ["member"] = _lastLocalUserName,
                             ["roomName"] = currentRoom.RoomName,
-                            ["ban"] = false
+                            ["ban"] = false,
+                            ["endRoomOnHostExit"] = true
                         },
                         cancellationToken)
                     .ConfigureAwait(false);

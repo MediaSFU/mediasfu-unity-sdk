@@ -51,6 +51,20 @@ Real microphone, camera, screen share, and remote playback require a media backe
 | `SetScreenShareEnabledAsync(bool)` | Start or stop local screen sharing. |
 | `RequestMediaPermissionAsync(MediaSfuTrackKind)` | Request host approval when the room policy requires it. |
 
+## Headless State And Media
+
+Create `MediaSfuHeadlessController` around an active `MediaSfuClient` when your Unity scene supplies all presentation and controls.
+
+| Member | Purpose |
+| --- | --- |
+| `CaptureSnapshot()` | Pure read that returns a copied, immutable room/participant/poll/media snapshot. Capture again to observe later state. |
+| `ResolveParticipantMedia(id, name, kind)` | Resolve membership ID or display name to current producer/track metadata; also accepts a track ID directly. |
+| `GetAllAudioTracks()` | Return every active audio track, including audio owned by participants shown in video layouts. |
+| `MediaTracks` / `AllAudioTracks` on the snapshot | Immutable track collections suitable for deterministic scene rendering. |
+| `Dispose()` | Release the controller's room and track event subscriptions. |
+
+Resolved media is metadata. Bind its `TrackId` through the configured companion mediasoup/WebRTC adapter; use `MediaSfuNativePluginRemoteVideoView` as the sample renderer for decoded video frames.
+
 ## mediasoup Transport Helpers
 
 These helpers expose the socket-side mediasoup operations needed by Unity media backends.

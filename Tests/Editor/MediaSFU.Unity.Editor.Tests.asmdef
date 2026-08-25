@@ -1,0 +1,21 @@
+{
+  "name": "MediaSFU.Unity.Editor.Tests",
+  "rootNamespace": "MediaSFU.Unity.Tests",
+  "references": [
+    "MediaSFU.Unity.Runtime"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false,
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

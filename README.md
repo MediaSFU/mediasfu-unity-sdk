@@ -50,8 +50,8 @@ Real audio, video, screen capture, encoding, decoding, and playback come from th
 Install the packages through Unity Package Manager with Git URLs:
 
 ```text
-https://github.com/MediaSFU/mediasfu-mediasoup-client-unity.git
-https://github.com/MediaSFU/mediasfu-unity-sdk.git
+https://github.com/MediaSFU/mediasfu-mediasoup-client-unity.git#0.1.0-preview.1
+https://github.com/MediaSFU/mediasfu-unity-sdk.git#0.1.0-preview.2
 ```
 
 Then:
@@ -63,6 +63,10 @@ Then:
 When you develop from source, add each package from disk and open its `package.json`.
 
 Cloud mode uses `https://mediasfu.com/v1/rooms` by default.
+
+For production apps, keep the MediaSFU API key on your server: proxy room creation and join from your backend, then return only the room response the Unity client needs. Supplying a key directly in a local Unity scene is convenient for local development or staging validation, but a shipped player is a client application and cannot keep that key secret. Explore request/response shapes in the [MediaSFU Sandbox](https://www.mediasfu.com/sandbox) and obtain API access from [MediaSFU](https://www.mediasfu.com/).
+
+MediaSFU Open means **your own locally/self-hosted MediaSFU media server**. Set `ConnectionMode` and `LocalLink`/`BaseUrl` for that server; it is not another hosted MediaSFU Cloud tier.
 
 ## Quick start
 
@@ -103,6 +107,39 @@ if (!connect.Success)
 }
 ```
 
+## Headless room state and media resolution
+
+`MediaSfuHeadlessController` is the UI-independent integration surface for custom Unity scenes. It captures immutable room snapshots, exposes room actions, resolves participant tracks correctly through membership IDs and producer/track IDs, and returns **all** active audio tracks (including audio belonging to participants shown on video tiles).
+
+```csharp
+using var headless = new MediaSfuHeadlessController(client);
+
+var snapshot = headless.CaptureSnapshot();
+if (snapshot.Readiness.MediaControlsReady)
+{
+    var adaVideo = headless.ResolveParticipantMedia(
+        participantName: "Ada",
+        kind: MediaSfuTrackKind.Video);
+
+    foreach (var audio in headless.GetAllAudioTracks())
+    {
+        // Bind audio.TrackId through your configured mediasoup/WebRTC adapter.
+    }
+
+    // Bind adaVideo.TrackId to your renderer when it is non-null.
+}
+```
+
+Capture a new snapshot whenever you need current room state; snapshots are intentionally copied and never mutate underneath your UI. Subscribe to `RoomChanged`, `TrackAdded`, and `TrackRemoved` when you want event-driven rendering. Dispose the headless controller when the scene/session ends so those subscriptions are released.
+
+The SDK exposes track metadata and resolution at the high level. The companion media package owns decoded frames and audio playback; use `MediaSfuNativePluginRemoteVideoView` from the sample or your own adapter to render the resolved `TrackId`.
+
+## Preview platform status
+
+This preview includes the C# room, signaling, moderation, transport, headless-state, and media-resolution contracts, together with editor-independent static checks. Native media behavior still depends on the companion plugin and the selected Unity target.
+
+The packaged Windows bridge exposes the remote-frame copy ABI used by `MediaSfuNativePluginRemoteVideoView`. The packaged Android bridge supports the create/invoke media path but does not yet expose remote-frame copying, so Android remote-video texture rendering is not included in this preview. Validate microphone, camera, remote playback, screen capture, leave, and teardown in an Editor/player build for every target you ship by following [Documentation~/MEDIA_RUNTIME_CHECKLIST.md](Documentation~/MEDIA_RUNTIME_CHECKLIST.md).
+
 ## Media bridge
 
 To enable microphone, camera, screen share, and remote playback, attach the companion media bridge with `MediaSfuNativePluginWebRtcEngine.TryCreateWebRtcDevice(...)` or provide your own `IMediaSfuWebRtcEngine` implementation.
@@ -116,9 +153,14 @@ Unity is a custom-scene integration path rather than a prebuilt meeting UI kit. 
 - Companion media client: [mediasfu-mediasoup-client-unity](https://github.com/MediaSFU/mediasfu-mediasoup-client-unity)
 - API contract: [Documentation~/API_CONTRACT.md](Documentation~/API_CONTRACT.md)
 - Native plugin contract: [Documentation~/NATIVE_PLUGIN_CONTRACT.md](Documentation~/NATIVE_PLUGIN_CONTRACT.md)
+- Headless/media API surface: [Documentation~/API_CONTRACT.md](Documentation~/API_CONTRACT.md)
 
 ## Repository layout
 
 - `Runtime/`: C# contracts and SDK facade
 - `Documentation~/`: public API and native plugin contracts
 - `Samples~/`: starter guidance for the first room flow
+
+## Host leave and rejoin
+
+Existing `LeaveRoomAsync()` calls keep their historical behavior and end a host-owned room. A host can leave without ending it by calling `LeaveRoomAsync(endRoomOnHostExit: false)`; `EndMeetingAsync()` always sends `true`. The Basic Room Flow sample exposes both inspector actions.
