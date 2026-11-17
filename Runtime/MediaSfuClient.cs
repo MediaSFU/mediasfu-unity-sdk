@@ -2304,6 +2304,9 @@ namespace MediaSFU.Unity
                         cancellationToken)
                     .ConfigureAwait(false);
                 var transport = ParseWebRtcTransportAck(acknowledgmentPayload, "CreateWebRtcTransport");
+                // turn-relay-v1: TURN credentials, when the server offers them, come beside params (never inside).
+                transport.IceRelayOffer = MediaSfuIceRelayOffer.FromTransportAcknowledgment(acknowledgmentPayload);
+                transport.IceRelaySignalling = BuildIceRelaySignalling(session);
                 return MediaSfuOperationResult<MediaSfuWebRtcTransport>.FromSuccess(transport);
             }
             catch (Exception error)
@@ -2313,6 +2316,35 @@ namespace MediaSFU.Unity
                     $"CreateWebRtcTransport failed: {error.Message}",
                     error.ToString());
             }
+        }
+
+        private MediaSfuIceRelaySignalling BuildIceRelaySignalling(SocketTransportSession session)
+        {
+            return new MediaSfuIceRelaySignalling
+            {
+                EmitWithAckAsync = (eventName, payload, cancellationToken) =>
+                    EmitSocketEventWithAckAsync(session, eventName, payload, cancellationToken),
+                EmitAsync = (eventName, payload, cancellationToken) =>
+                    SendSocketEventAsync(session, eventName, payload, cancellationToken),
+                IsCurrent = () =>
+                    !_disposed &&
+                    session.Socket != null &&
+                    session.Socket.State == WebSocketState.Open &&
+                    (ReferenceEquals(session, _socketTransportSession) ||
+                     ReferenceEquals(session, _consumeSocketTransportSession)),
+                OnNetworkBlocked = () => PublishNetworkBlocked(session)
+            };
+        }
+
+        private void PublishNetworkBlocked(SocketTransportSession session)
+        {
+            // Once per media socket, however many transports on it are blocked.
+            if (Interlocked.Exchange(ref session.NetworkBlockedNoticeShown, 1) != 0)
+            {
+                return;
+            }
+
+            PublishError("NetworkBlocked", MediaSfuIceRelayFallback.NetworkBlockedMessage);
         }
 
         private async Task<MediaSfuOperationResult<bool>> ConnectLocalMediaBackendWebRtcTransportAsync(
@@ -12199,6 +12231,9 @@ namespace MediaSFU.Unity
             public CancellationTokenSource ReceiveLoopCancellation { get; set; }
 
             public Task ReceiveLoopTask { get; set; }
+
+            // turn-relay-v1: 1 once the blocked-network message was shown for this socket.
+            public int NetworkBlockedNoticeShown;
         }
 
         private sealed class SocketPacketMetadata

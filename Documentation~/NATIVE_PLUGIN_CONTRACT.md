@@ -84,6 +84,12 @@ The Unity runtime invokes these operations:
 - `getRemoteVideoFrameInfo`
 - `copyRemoteVideoFrame`
 
+Optional network relay operations (see [Network Relay Operations](#network-relay-operations)):
+
+- `getTransportIceState`
+- `updateIceServers`
+- `restartIce`
+
 ## Backend Description
 
 `describeBackend` lets Unity inspect the installed bridge before room media starts.
@@ -126,6 +132,29 @@ Capability values are platform-specific. The managed helper uses them to surface
 6. The host app sends the consume request through the MediaSFU socket flow.
 7. Unity calls `bindConsumer` with the returned consumer payload.
 8. Unity calls `getRemoteVideoFrameInfo` and `copyRemoteVideoFrame` when a Unity texture needs the latest remote frame.
+
+## Network Relay Operations
+
+Some networks (corporate firewalls, hotels, some VPNs) block the UDP and TCP ports MediaSFU media servers use. When the server offers a TURN relay, Unity restarts ICE once through that relay if a transport is still unconnected after the server's wait, and raises `ErrorOccurred` with the `NetworkBlocked` operation if the network still blocks the call. The server decides whether a relay is offered and how long to wait; there is no client setting.
+
+A bridge opts in by implementing three operations. Each payload names the transport:
+
+```json
+{ "direction": "send", "transportId": "server-transport-id" }
+```
+
+`direction` is `send` or `recv`.
+
+| Operation | Extra payload field | Result |
+|---|---|---|
+| `getTransportIceState` | none | `{ "connectionState": "connecting", "candidateType": "relay", "protocol": "udp", "relayProtocol": "tls" }` |
+| `updateIceServers` | `iceServersJson`: JSON array of `{ "urls", "username", "credential" }` | none |
+| `restartIce` | `iceParametersJson`: the new remote ICE parameters | none |
+
+- `connectionState` uses the WebRTC values (`new`, `checking`, `connecting`, `connected`, `completed`, `disconnected`, `failed`, `closed`). `candidateType`, `protocol`, and `relayProtocol` describe the selected local candidate and may be empty when unknown.
+- `updateIceServers` must keep the TURN `username` and `credential`. A bridge that cannot apply them should fail the operation; Unity then skips the relay restart instead of asking the server for new ICE parameters.
+- `initializeSendTransport` and `initializeReceiveTransport` also carry a top-level `iceServersJson` beside `transport`. It is non-empty only when the server asks for the relay from the start; pass those servers to the peer connection configuration for that transport.
+- A bridge that answers these operations with `native_bridge_unknown_operation` or `native_bridge_unimplemented_operation` keeps the earlier behavior: no relay restart and no blocked-network message.
 
 ## Frame Copy
 

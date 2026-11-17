@@ -2,7 +2,8 @@
   "name": "MediaSFU.Unity.Editor.Tests",
   "rootNamespace": "MediaSFU.Unity.Tests",
   "references": [
-    "MediaSFU.Unity.Runtime"
+    "MediaSFU.Unity.Runtime",
+    "MediaSFU.MediasoupClientUnity.Runtime"
   ],
   "includePlatforms": [
     "Editor"
