@@ -30,6 +30,11 @@
       "displayName": "Basic Room Flow",
       "description": "Starter room flow for create, join, media attachment, controls, and leave/end behavior.",
       "path": "Samples~/BasicRoomFlow"
+    },
+    {
+      "displayName": "Video Call Quickstart",
+      "description": "A small video call: create or join a room, local and remote video, mute, camera and leave, in one component with no scene setup.",
+      "path": "Samples~/VideoCallQuickstart"
     }
   ]
 }

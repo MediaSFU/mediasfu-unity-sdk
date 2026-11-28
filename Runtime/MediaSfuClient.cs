@@ -6,12 +6,15 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using ClientContracts = MediaSFU.MediasoupClientUnity.Contracts;
 using MediaSFU.Unity.Json;
+
+[assembly: InternalsVisibleTo("MediaSFU.Unity.Editor.Tests")]
 
 namespace MediaSFU.Unity
 {
@@ -54,6 +57,10 @@ namespace MediaSFU.Unity
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _pendingRoomStateAudioProducerIds =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Kind from each consume reply, by producer id. "new-pipe-producer" announcements carry no kind (web and
+        // Flutter peers that start their camera after this client joined), so TrackAdded falls back to this.
+        private readonly Dictionary<string, string> _consumedKindByProducerId =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _screenProducerHintIds =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _screenProducerHintParticipantNames =
@@ -257,8 +264,8 @@ namespace MediaSFU.Unity
 
                 var detail =
                     roomValidation == null
-                        ? $"Socket transport connected: sid={handshake.SessionId} polling={handshake.TransportUrl} websocket={transportSession.TransportUrl} namespace={connectionPlan.Namespace} room={connectionPlan.RoomName}."
-                        : $"Room validation acknowledged: sid={handshake.SessionId} websocket={transportSession.TransportUrl} room={connectionPlan.RoomName} hasRtpCapabilities={roomValidation.HasRtpCapabilities}.";
+                        ? $"Socket transport connected: sid={handshake.SessionId} polling={RedactSocketPacketPreview(handshake.TransportUrl)} websocket={RedactSocketPacketPreview(transportSession.TransportUrl)} namespace={connectionPlan.Namespace} room={connectionPlan.RoomName}."
+                        : $"Room validation acknowledged: sid={handshake.SessionId} websocket={RedactSocketPacketPreview(transportSession.TransportUrl)} room={connectionPlan.RoomName} hasRtpCapabilities={roomValidation.HasRtpCapabilities}.";
                 return MediaSfuOperationResult<bool>.FromSuccess(true, detail);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -2506,6 +2513,14 @@ namespace MediaSFU.Unity
                     .ConfigureAwait(false);
 
                 var response = ParseConsumeTrackAck(acknowledgmentPayload, "ConsumeTrack");
+                if (!string.IsNullOrWhiteSpace(response?.Kind))
+                {
+                    lock (_knownRemoteProducerIdsGate)
+                    {
+                        _consumedKindByProducerId[request.RemoteProducerId] = response.Kind;
+                    }
+                }
+
                 return MediaSfuOperationResult<MediaSfuConsumeResponse>.FromSuccess(response);
             }
             catch (Exception error)
@@ -4169,8 +4184,11 @@ namespace MediaSFU.Unity
 
         private void ValidateClientConfiguration()
         {
+            // A Cloud client pointed at your own backend (BaseUrl) may hold no key at all: the backend
+            // adds the key, and the media sockets then authenticate with the room secret it returns.
             var requiresCloudCredentials = Options.ConnectMediaSfu &&
-                                           Options.ConnectionMode != MediaSfuConnectionMode.CommunityEdition;
+                                           Options.ConnectionMode != MediaSfuConnectionMode.CommunityEdition &&
+                                           !UsesOwnRoomsBackend(Options);
 
             if (requiresCloudCredentials)
             {
@@ -4191,6 +4209,13 @@ namespace MediaSFU.Unity
                 throw new InvalidOperationException(
                     "CommunityEdition and Hybrid modes require MediaSfuClientOptions.LocalLink.");
             }
+        }
+
+        internal static bool UsesOwnRoomsBackend(MediaSfuClientOptions options)
+        {
+            return options != null &&
+                   options.ConnectionMode == MediaSfuConnectionMode.Cloud &&
+                   !string.IsNullOrWhiteSpace(options.BaseUrl);
         }
 
         public MediaSfuSocketConnectionPlan BuildSocketConnectionPlan()
@@ -4254,9 +4279,14 @@ namespace MediaSFU.Unity
             CancellationToken cancellationToken)
         {
             using var requestMessage = new HttpRequestMessage(HttpMethod.Post, endpoint);
-            requestMessage.Headers.Authorization = new AuthenticationHeaderValue(
-                "Bearer",
-                $"{Options.Credentials.ApiUserName}:{Options.Credentials.ApiKey}");
+            if (!string.IsNullOrWhiteSpace(Options.Credentials?.ApiUserName) &&
+                !string.IsNullOrWhiteSpace(Options.Credentials?.ApiKey))
+            {
+                requestMessage.Headers.Authorization = new AuthenticationHeaderValue(
+                    "Bearer",
+                    $"{Options.Credentials.ApiUserName}:{Options.Credentials.ApiKey}");
+            }
+
             requestMessage.Content = new StringContent(
                 JsonSerializer.Serialize(payload),
                 Encoding.UTF8,
@@ -4554,7 +4584,7 @@ namespace MediaSFU.Unity
                 try
                 {
                     Console.WriteLine(
-                        "MediaSfu receive " + joinAttempt.Key + " start transport=" + (session?.TransportUrl ?? string.Empty) +
+                        "MediaSfu receive " + joinAttempt.Key + " start transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                         " namespace=" + (session?.Namespace ?? string.Empty) +
                         " roomName=" + (CurrentRoom?.RoomName ?? string.Empty) +
                         " attempt=" + attemptSummary);
@@ -4567,7 +4597,7 @@ namespace MediaSFU.Unity
                         .ConfigureAwait(false);
 
                     Console.WriteLine(
-                        "MediaSfu receive " + joinAttempt.Key + " completed transport=" + (session?.TransportUrl ?? string.Empty) +
+                        "MediaSfu receive " + joinAttempt.Key + " completed transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                         " namespace=" + (session?.Namespace ?? string.Empty) +
                         " attempt=" + attemptSummary);
 
@@ -4578,7 +4608,7 @@ namespace MediaSFU.Unity
                 catch (Exception error)
                 {
                     Console.WriteLine(
-                        "MediaSfu receive " + joinAttempt.Key + " failed transport=" + (session?.TransportUrl ?? string.Empty) +
+                        "MediaSfu receive " + joinAttempt.Key + " failed transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                         " namespace=" + (session?.Namespace ?? string.Empty) +
                         " attempt=" + attemptSummary +
                         " reason=" + error.Message);
@@ -4590,7 +4620,7 @@ namespace MediaSFU.Unity
                 ? string.Empty
                 : string.Join(",", LastRoomValidation.RoomRecvIps);
             throw new InvalidOperationException(
-                "consume room join failed on transport=" + (session?.TransportUrl ?? string.Empty) +
+                "consume room join failed on transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                 " namespace=" + (session?.Namespace ?? string.Empty) +
                 " roomRecvIps=" + roomRecvIps +
                 " lastConsumeOut=" + _lastConsumeSocketOutboundPacket +
@@ -4724,7 +4754,7 @@ namespace MediaSFU.Unity
                     .ConfigureAwait(false);
 
                 Console.WriteLine(
-                    "MediaSfu receive " + eventName + " primed transport=" + (session?.TransportUrl ?? string.Empty) +
+                    "MediaSfu receive " + eventName + " primed transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                     " namespace=" + (session?.Namespace ?? string.Empty) +
                     " roomName=" + (CurrentRoom?.RoomName ?? string.Empty));
 
@@ -4777,7 +4807,7 @@ namespace MediaSFU.Unity
 
             Console.WriteLine(
                 "MediaSfu receive " + operation + " ready for room-state producer reconciliation transport=" +
-                (session?.TransportUrl ?? string.Empty) +
+                RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                 " namespace=" + (session?.Namespace ?? string.Empty) +
                 " participants=" + (CurrentRoom?.Participants?.Count ?? 0));
 
@@ -4891,7 +4921,7 @@ namespace MediaSFU.Unity
 
                 Console.WriteLine(
                     "MediaSfu receive room-state reconciliation delayMs=" + reconciliationDelayMs +
-                    " transport=" + (session?.TransportUrl ?? string.Empty) +
+                    " transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                     " namespace=" + (session?.Namespace ?? string.Empty) +
                     " participants=" + CurrentRoom.Participants.Count);
 
@@ -5189,12 +5219,44 @@ namespace MediaSFU.Unity
 
         private string AppendSocketCredentialQuery(string endpoint)
         {
-            var apiUserName = !string.IsNullOrWhiteSpace(CurrentRoom?.ApiUserName)
-                ? CurrentRoom.ApiUserName
-                : Options.Credentials?.ApiUserName ?? string.Empty;
-            var apiKey = Options.Credentials?.ApiKey ?? string.Empty;
+            return AppendSocketCredentialQuery(
+                endpoint,
+                CurrentRoom,
+                Options.Credentials?.ApiUserName ?? string.Empty,
+                Options.Credentials?.ApiKey ?? string.Empty);
+        }
 
-            if (string.IsNullOrWhiteSpace(apiUserName) && string.IsNullOrWhiteSpace(apiKey))
+        /// <summary>
+        /// Media sockets authenticate the way the web SDK does: once a room was created or joined, with the
+        /// room name and the room's own secret (<c>apiToken</c>), so the account API key never travels to a
+        /// media node. Only a client without a room secret falls back to <c>apiUserName</c> + <c>apiKey</c>.
+        /// </summary>
+        internal static string AppendSocketCredentialQuery(
+            string endpoint,
+            MediaSfuRoom room,
+            string configuredApiUserName,
+            string configuredApiKey)
+        {
+            string apiUserName;
+            string credentialName;
+            string credentialValue;
+
+            if (IsRoomSecretToken(room?.Secret) && !string.IsNullOrWhiteSpace(room?.RoomName))
+            {
+                apiUserName = room.RoomName;
+                credentialName = "apiToken";
+                credentialValue = room.Secret;
+            }
+            else
+            {
+                apiUserName = !string.IsNullOrWhiteSpace(room?.ApiUserName)
+                    ? room.ApiUserName
+                    : configuredApiUserName ?? string.Empty;
+                credentialName = "apiKey";
+                credentialValue = configuredApiKey ?? string.Empty;
+            }
+
+            if (string.IsNullOrWhiteSpace(apiUserName) && string.IsNullOrWhiteSpace(credentialValue))
             {
                 return endpoint;
             }
@@ -5216,9 +5278,9 @@ namespace MediaSFU.Unity
                 queryParts.Add("apiUserName=" + Uri.EscapeDataString(apiUserName));
             }
 
-            if (!string.IsNullOrWhiteSpace(apiKey))
+            if (!string.IsNullOrWhiteSpace(credentialValue))
             {
-                queryParts.Add("apiKey=" + Uri.EscapeDataString(apiKey));
+                queryParts.Add(credentialName + "=" + Uri.EscapeDataString(credentialValue));
             }
 
             var builder = new UriBuilder(uri)
@@ -5227,6 +5289,11 @@ namespace MediaSFU.Unity
             };
 
             return builder.Uri.ToString().TrimEnd('/');
+        }
+
+        private static bool IsRoomSecretToken(string value)
+        {
+            return !string.IsNullOrEmpty(value) && value.Length == 64 && AlphanumericPattern.IsMatch(value);
         }
 
         private static string BuildPollingHandshakeUrl(SocketConnectionTarget target)
@@ -5683,7 +5750,7 @@ namespace MediaSFU.Unity
             Console.WriteLine("MediaSfu " + summary + " :: " + packetPreview);
         }
 
-        private static string RedactSocketPacketPreview(string packetPreview)
+        internal static string RedactSocketPacketPreview(string packetPreview)
         {
             if (string.IsNullOrWhiteSpace(packetPreview))
             {
@@ -7424,7 +7491,19 @@ namespace MediaSFU.Unity
                 }
 
                 var producerId = TryGetString(root, "producerId", "remoteProducerId") ?? remoteProducer.ProducerId;
+                string consumedKind;
+                lock (_knownRemoteProducerIdsGate)
+                {
+                    _consumedKindByProducerId.TryGetValue(producerId ?? string.Empty, out consumedKind);
+                    _consumedKindByProducerId.Remove(producerId ?? string.Empty);
+                }
+
                 var rawKind = TryGetString(root, "kind");
+                if (string.IsNullOrWhiteSpace(rawKind))
+                {
+                    rawKind = consumedKind;
+                }
+
                 if (string.IsNullOrWhiteSpace(rawKind))
                 {
                     return;
@@ -8161,6 +8240,7 @@ namespace MediaSFU.Unity
             lock (_knownRemoteProducerIdsGate)
             {
                 _knownRemoteProducerIds.Clear();
+                _consumedKindByProducerId.Clear();
                 _pendingRoomStateAudioProducerIds.Clear();
                 _screenProducerHintIds.Clear();
             }
@@ -11875,7 +11955,10 @@ namespace MediaSFU.Unity
                     Link = TryGetString(root, "link") ?? string.Empty,
                     Secret = TryGetString(root, "secret") ?? string.Empty,
                     SecureCode = TryGetString(root, "secureCode") ?? string.Empty,
-                    ApiUserName = Options.Credentials?.ApiUserName ?? string.Empty
+                    // A client behind your own backend may hold no API username; the web SDK then uses the room name.
+                    ApiUserName = string.IsNullOrWhiteSpace(Options.Credentials?.ApiUserName)
+                        ? roomName
+                        : Options.Credentials.ApiUserName
                 };
 
                 var recordingParametersElement = TryGetNestedElement(root, "recordingParams", "recordParams");
