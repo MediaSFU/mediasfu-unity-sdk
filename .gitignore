@@ -37,3 +37,6 @@ crashlytics-build.properties
 # Local MediaSFU validation credentials
 .mediasfu*.env
 mediasfu*_creds.txt
+
+# Internal maintainer notes (never published)
+.codex-notes/

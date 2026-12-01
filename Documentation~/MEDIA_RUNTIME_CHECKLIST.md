@@ -2,7 +2,7 @@
 
 Use this checklist when validating real audio, video, screen share, and remote playback in a Unity scene.
 
-For `0.1.0-preview.3`, run the complete remote-frame checklist on Windows. The packaged Android bridge does not yet include remote-video texture frame copying; Android create/invoke checks do not prove remote rendering.
+For `0.1.0-preview.4`, run the complete remote-frame checklist on Windows. The packaged Android bridge does not yet include remote-video texture frame copying; Android create/invoke checks do not prove remote rendering.
 
 ## Prerequisites
 

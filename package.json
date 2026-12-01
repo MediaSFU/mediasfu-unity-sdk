@@ -1,7 +1,7 @@
 {
   "name": "com.mediasfu.unity",
   "displayName": "MediaSFU Unity SDK",
-  "version": "0.1.0-preview.3",
+  "version": "0.1.0-preview.4",
   "unity": "2022.3",
   "description": "Unity WebRTC SDK for MediaSFU video conferencing, live streaming, webinars, screen sharing, chat, recording, whiteboard, moderation, and real-time rooms.",
   "keywords": [
@@ -22,7 +22,7 @@
   },
   "license": "MIT",
   "dependencies": {
-    "com.mediasfu.mediasoup-client-unity": "0.1.0-preview.2",
+    "com.mediasfu.mediasoup-client-unity": "0.1.0-preview.3",
     "com.unity.nuget.newtonsoft-json": "3.2.2"
   },
   "samples": [

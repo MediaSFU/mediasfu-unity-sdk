@@ -39,7 +39,7 @@ test('headless controller exposes deterministic media and lifecycle surfaces', (
 });
 
 test('preview package and platform boundary are explicit', () => {
-  assert.equal(packageManifest.version, '0.1.0-preview.3');
+  assert.equal(packageManifest.version, '0.1.0-preview.4');
   assert.match(readme, /Android remote-video texture rendering is not included in this preview/);
   assert.match(readme, /MEDIA_RUNTIME_CHECKLIST\.md/);
 });

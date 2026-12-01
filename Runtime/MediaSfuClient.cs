@@ -26,7 +26,7 @@ namespace MediaSFU.Unity
     /// caller has not attached the backend-specific local media or WebRTC device
     /// required for that slice.
     /// </summary>
-    public sealed class MediaSfuClient : IDisposable
+    public sealed partial class MediaSfuClient : IDisposable
     {
         private const string DefaultCloudBaseUrl = "https://mediasfu.com";
         private const string DefaultCloudRoomsEndpoint = DefaultCloudBaseUrl + "/v1/rooms";
@@ -216,14 +216,18 @@ namespace MediaSFU.Unity
                     "JoinRoom requires both MeetingId and UserName.");
             }
 
+            // SDK parity spec §10: send the remembered credential as rejoinSecret; on an older server's "already
+            // taken", reuse it.
+            var storedCredential = ReadStoredRejoinCredential(request.MeetingId, request.UserName);
             return await ExecuteRoomOperationAsync(
                 MediaSfuConnectionState.JoiningRoom,
                 "JoinRoom",
                 ResolveJoinEndpoint(),
-                BuildJoinPayload(request),
+                AddRejoinSecret(BuildJoinPayload(request), request.RejoinSecret, storedCredential),
                 request.UserName,
                 request.IsLevel,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                storedCredential).ConfigureAwait(false);
         }
 
         public async Task<MediaSfuOperationResult<bool>> ConnectMediaAsync(CancellationToken cancellationToken = default)
@@ -244,12 +248,12 @@ namespace MediaSFU.Unity
                 LastSocketConnectionPlan = connectionPlan;
 
                 SetConnectionState(MediaSfuConnectionState.ConnectingSocket);
-                var handshake = await ProbeSocketHandshakeAsync(connectionTarget, cancellationToken).ConfigureAwait(false);
-                LastSocketHandshake = handshake;
                 await CloseSocketTransportAsync(markDisconnected: false).ConfigureAwait(false);
 
-                var transportSession = await ConnectSocketTransportAsync(connectionTarget, handshake, cancellationToken)
+                // SDK parity spec §3–4: admitted on connection-success, or a typed error (phase, reason, stage).
+                var (handshake, transportSession) = await ConnectMediaSocketAsync(connectionTarget, cancellationToken)
                     .ConfigureAwait(false);
+                LastSocketHandshake = handshake;
                 _socketTransportSession = transportSession;
                 transportSession.ReceiveLoopTask = Task.Run(
                     () => ReceiveSocketPacketsAsync(transportSession),
@@ -257,7 +261,7 @@ namespace MediaSFU.Unity
                 var roomValidation = await ValidateJoinedRoomAsync(transportSession, cancellationToken).ConfigureAwait(false);
                 LastRoomValidation = roomValidation;
                 _mediaNegotiationRoomValidation = CloneRoomValidation(roomValidation);
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu room validation codec summary: " +
                     DescribeRtpCapabilitiesSummary(roomValidation?.RtpCapabilitiesJson));
                 SetConnectionState(roomValidation == null ? MediaSfuConnectionState.Connected : MediaSfuConnectionState.InRoom);
@@ -280,7 +284,7 @@ namespace MediaSFU.Unity
                 LastSocketHandshake = null;
                 LastRoomValidation = null;
                 SetConnectionState(MediaSfuConnectionState.Failed);
-                PublishError("ConnectMedia", error.Message, error.ToString());
+                PublishConnectError("ConnectMedia", error);
                 return MediaSfuOperationResult<bool>.FromFailure(
                     $"ConnectMedia failed: {error.Message}",
                     error.ToString());
@@ -1319,32 +1323,41 @@ namespace MediaSFU.Unity
                         "StartOrUpdateBreakoutRoomsAsync cannot start breakout rooms while screen sharing is active."));
             }
 
-            var normalizedRooms = NormalizeBreakoutRooms(request.Rooms);
-            if (normalizedRooms.Count == 0)
-            {
-                return Task.FromResult(
-                    MediaSfuOperationResult<bool>.FromFailure(
-                        "StartOrUpdateBreakoutRoomsAsync requires at least one breakout room with participants."));
-            }
-
             var eventName = CurrentRoom?.Breakout?.Started == true && CurrentRoom.Breakout.Ended == false
                 ? "updateBreakout"
                 : "startBreakout";
+            var isUpdate = string.Equals(eventName, "updateBreakout", StringComparison.Ordinal);
+
+            // Breakout rooms v2: rooms keep their positions (an edit of running rooms may leave one empty), and the
+            // plan is checked with the server's own reasons before it is sent.
+            var normalizedRooms = NormalizeBreakoutRooms(request.Rooms);
+            var invalidReason = ValidateBreakoutRooms(normalizedRooms, null, allowEmptyRooms: isUpdate);
+            if (invalidReason != null)
+            {
+                return Task.FromResult(MediaSfuOperationResult<bool>.FromFailure(invalidReason));
+            }
+
             var newParticipantAction = string.IsNullOrWhiteSpace(request.NewParticipantAction)
                 ? "autoAssignNewRoom"
                 : request.NewParticipantAction.Trim();
+            var payload = new Dictionary<string, object>
+            {
+                ["breakoutRooms"] = BuildBreakoutRoomsPayload(normalizedRooms),
+                ["newParticipantAction"] = newParticipantAction,
+                ["roomName"] = CurrentRoom?.RoomName ?? string.Empty
+            };
+            if (!isUpdate && request.DurationSeconds.HasValue && request.DurationSeconds.Value > 0)
+            {
+                payload["durationSeconds"] = request.DurationSeconds.Value;
+            }
 
-            return SendBooleanAckSocketEventAsync(
+            return SendBooleanAckSocketEventWithAckAsync(
                 "StartOrUpdateBreakoutRooms",
                 eventName,
-                new Dictionary<string, object>
-                {
-                    ["breakoutRooms"] = BuildBreakoutRoomsPayload(normalizedRooms),
-                    ["newParticipantAction"] = newParticipantAction,
-                    ["roomName"] = CurrentRoom?.RoomName ?? string.Empty
-                },
-                nextRoom => ApplyBreakoutRoomsStartedState(nextRoom, normalizedRooms, eventName),
-                cancellationToken);
+                payload,
+                ack => ApplyBreakoutTimerFromAck(ack, cleared: false),
+                cancellationToken,
+                nextRoom => ApplyBreakoutRoomsStartedState(nextRoom, normalizedRooms, eventName));
         }
 
         public Task<MediaSfuOperationResult<bool>> StopBreakoutRoomsAsync(
@@ -2494,7 +2507,7 @@ namespace MediaSFU.Unity
             try
             {
                 var filteredRtpCapabilitiesJson = FilterRtpCapabilities(request.RtpCapabilitiesJson);
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu consume request summary: remoteProducerId=" + request.RemoteProducerId +
                     " serverConsumerTransportId=" + request.ServerConsumerTransportId +
                     " " + DescribeRtpCapabilitiesDetail(filteredRtpCapabilitiesJson));
@@ -3276,16 +3289,12 @@ namespace MediaSFU.Unity
                             new MediaSfuBreakoutParticipant
                             {
                                 DisplayName = participant.DisplayName.Trim(),
-                                BreakRoom = participant.BreakRoom ?? roomIndex
+                                BreakRoom = roomIndex
                             });
                     }
                 }
 
-                if (normalizedRoom.Count > 0)
-                {
-                    normalizedRooms.Add(normalizedRoom);
-                }
-
+                normalizedRooms.Add(normalizedRoom);
                 roomIndex += 1;
             }
 
@@ -3351,10 +3360,7 @@ namespace MediaSFU.Unity
                     }
                 }
 
-                if (payloadRoom.Count > 0)
-                {
-                    payloadRooms.Add(payloadRoom);
-                }
+                payloadRooms.Add(payloadRoom);
             }
 
             return payloadRooms;
@@ -3545,6 +3551,7 @@ namespace MediaSFU.Unity
 
             breakout.Started = true;
             breakout.Ended = false;
+            breakout.EndReason = string.Empty;
             breakout.Status = string.Equals(eventName, "updateBreakout", StringComparison.OrdinalIgnoreCase)
                 ? "updated"
                 : "started";
@@ -3561,6 +3568,9 @@ namespace MediaSFU.Unity
             breakout.Started = false;
             breakout.Ended = true;
             breakout.Status = "ended";
+            breakout.EndReason = string.IsNullOrWhiteSpace(breakout.EndReason) ? "host" : breakout.EndReason;
+            breakout.EndsAtEpochMs = null;
+            breakout.TimerSeconds = null;
         }
 
         private static void ApplyWhiteboardStartedState(
@@ -4144,6 +4154,7 @@ namespace MediaSFU.Unity
         {
             _disposed = true;
             CloseSocketTransportSynchronously(markDisconnected: false);
+            CancelBreakoutWarning();
             if (_ownsHttpClient)
             {
                 _httpClient.Dispose();
@@ -4238,7 +4249,8 @@ namespace MediaSFU.Unity
             IReadOnlyDictionary<string, object> payload,
             string localUserName,
             string localIsLevel,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            MediaSfuRejoinCredential storedCredential = null)
         {
             SetConnectionState(pendingState);
 
@@ -4250,12 +4262,14 @@ namespace MediaSFU.Unity
                     payload,
                     localUserName,
                     localIsLevel,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    storedCredential).ConfigureAwait(false);
 
                 if (result.Success && result.Value != null)
                 {
                     _lastLocalUserName = localUserName ?? string.Empty;
                     _lastLocalIsLevel = localIsLevel ?? string.Empty;
+                    RememberRejoinCredential(result.Value, localUserName);
                     SetCurrentRoom(result.Value);
                 }
 
@@ -4276,7 +4290,8 @@ namespace MediaSFU.Unity
             IReadOnlyDictionary<string, object> payload,
             string localUserName,
             string localIsLevel,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            MediaSfuRejoinCredential storedCredential = null)
         {
             using var requestMessage = new HttpRequestMessage(HttpMethod.Post, endpoint);
             if (!string.IsNullOrWhiteSpace(Options.Credentials?.ApiUserName) &&
@@ -4311,6 +4326,17 @@ namespace MediaSFU.Unity
                 }
 
                 var (error, detail) = ParseErrorResponse(bodyText, response.ReasonPhrase);
+                if (storedCredential != null && MediaSfuRejoinCredentials.IsNameTakenRefusal(error, bodyText))
+                {
+                    var reused = BuildRoomFromRejoinCredential(storedCredential, localUserName, localIsLevel);
+                    if (reused != null)
+                    {
+                        return MediaSfuOperationResult<MediaSfuRoom>.FromSuccess(
+                            reused,
+                            "The name is already in this room; reused the credential stored for it.");
+                    }
+                }
+
                 PublishError(operation, error, detail);
                 return MediaSfuOperationResult<MediaSfuRoom>.FromFailure(error, detail);
             }
@@ -4397,7 +4423,8 @@ namespace MediaSFU.Unity
         private async Task<SocketTransportSession> ConnectSocketTransportAsync(
             SocketConnectionTarget target,
             MediaSfuSocketHandshake handshake,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Action onTransportOpened = null)
         {
             var transportUrl = BuildWebSocketTransportUri(target);
             var socket = new ClientWebSocket();
@@ -4413,6 +4440,7 @@ namespace MediaSFU.Unity
                 }
 
                 await ConnectWebSocketAsync(socket, transportUrl, timeoutCancellation.Token).ConfigureAwait(false);
+                onTransportOpened?.Invoke();
 
                 var openPacket = await ReceiveNextTextPacketAsync(socket, timeoutCancellation.Token).ConfigureAwait(false);
                 if (!openPacket.StartsWith("0", StringComparison.Ordinal))
@@ -4430,13 +4458,17 @@ namespace MediaSFU.Unity
                         timeoutCancellation.Token)
                     .ConfigureAwait(false);
 
+                var earlyPackets = new Queue<string>();
+                await WaitForConnectionSuccessAsync(socket, earlyPackets, timeoutCancellation.Token).ConfigureAwait(false);
+
                 return new SocketTransportSession
                 {
                     Socket = socket,
                     TransportUrl = transportUrl.ToString(),
                     Namespace = target.Namespace,
                     ReceiveLoopCancellation = new CancellationTokenSource(),
-                    NamespaceConnectPacket = connectPacket
+                    NamespaceConnectPacket = connectPacket,
+                    EarlyPackets = earlyPackets
                 };
             }
             catch
@@ -4507,6 +4539,12 @@ namespace MediaSFU.Unity
                     cancellationToken)
                 .ConfigureAwait(false);
             var acknowledgment = ParseRoomValidation(acknowledgmentPayload);
+
+            if (acknowledgment.SessionReplaced)
+            {
+                Interlocked.Exchange(ref _sessionReplacedAtMs, NowMs());
+                throw new SessionReplacedJoinException();
+            }
 
             if (!acknowledgment.HasRtpCapabilities)
             {
@@ -4583,7 +4621,7 @@ namespace MediaSFU.Unity
                 string acknowledgmentPayload;
                 try
                 {
-                    Console.WriteLine(
+                    WriteLog(
                         "MediaSfu receive " + joinAttempt.Key + " start transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                         " namespace=" + (session?.Namespace ?? string.Empty) +
                         " roomName=" + (CurrentRoom?.RoomName ?? string.Empty) +
@@ -4596,7 +4634,7 @@ namespace MediaSFU.Unity
                             cancellationToken)
                         .ConfigureAwait(false);
 
-                    Console.WriteLine(
+                    WriteLog(
                         "MediaSfu receive " + joinAttempt.Key + " completed transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                         " namespace=" + (session?.Namespace ?? string.Empty) +
                         " attempt=" + attemptSummary);
@@ -4607,7 +4645,7 @@ namespace MediaSFU.Unity
                 }
                 catch (Exception error)
                 {
-                    Console.WriteLine(
+                    WriteLog(
                         "MediaSfu receive " + joinAttempt.Key + " failed transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                         " namespace=" + (session?.Namespace ?? string.Empty) +
                         " attempt=" + attemptSummary +
@@ -4753,7 +4791,7 @@ namespace MediaSFU.Unity
                         cancellationToken)
                     .ConfigureAwait(false);
 
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu receive " + eventName + " primed transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                     " namespace=" + (session?.Namespace ?? string.Empty) +
                     " roomName=" + (CurrentRoom?.RoomName ?? string.Empty));
@@ -4793,7 +4831,7 @@ namespace MediaSFU.Unity
             }
             catch (Exception error)
             {
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu receive piped transport priming skipped reason=" + error.Message);
             }
         }
@@ -4805,7 +4843,7 @@ namespace MediaSFU.Unity
             _receiveAllPipedTransportsPrimed = true;
             _consumeRoomRemoteProducerReconciliationNotBeforeUtc = null;
 
-            Console.WriteLine(
+            WriteLog(
                 "MediaSfu receive " + operation + " ready for room-state producer reconciliation transport=" +
                 RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                 " namespace=" + (session?.Namespace ?? string.Empty) +
@@ -4826,7 +4864,7 @@ namespace MediaSFU.Unity
             var root = ParseAckPayloadRoot(acknowledgmentPayload, operation);
             if (root.ValueKind != JsonValueKind.Array)
             {
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu receive " + operation + " skipped unexpected producer payload shape=" + root.ValueKind);
                 return;
             }
@@ -4919,7 +4957,7 @@ namespace MediaSFU.Unity
                     return;
                 }
 
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu receive room-state reconciliation delayMs=" + reconciliationDelayMs +
                     " transport=" + RedactSocketPacketPreview(session?.TransportUrl ?? string.Empty) +
                     " namespace=" + (session?.Namespace ?? string.Empty) +
@@ -4932,7 +4970,7 @@ namespace MediaSFU.Unity
             }
             catch (Exception error)
             {
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu receive room-state reconciliation skipped reason=" + error.Message);
             }
         }
@@ -4964,12 +5002,10 @@ namespace MediaSFU.Unity
                 return session;
             }
 
-            Console.WriteLine(
+            WriteLog(
                 "MediaSfu receive consume target candidates=" + string.Join(",", consumeSocketIps));
 
-            var target = BuildConsumeSocketConnectionTarget(consumeSocketIps[0]);
-            var handshake = await ProbeSocketHandshakeAsync(target, cancellationToken).ConfigureAwait(false);
-            session = await ConnectSocketTransportAsync(target, handshake, cancellationToken).ConfigureAwait(false);
+            session = await ConnectConsumeSocketAsync(consumeSocketIps, cancellationToken).ConfigureAwait(false);
             _consumeSocketTransportSession = session;
             session.ReceiveLoopTask = Task.Run(
                 () => ReceiveSocketPacketsAsync(session),
@@ -5011,35 +5047,8 @@ namespace MediaSFU.Unity
                 return new List<string>();
             }
 
-            Dictionary<string, string> altDomains = null;
-            if (consumingDomains.HasAltDomains && !string.IsNullOrWhiteSpace(consumingDomains.AltDomainsJson))
-            {
-                try
-                {
-                    using var document = JsonDocument.Parse(consumingDomains.AltDomainsJson);
-                    var root = document.RootElement;
-                    if (root.ValueKind == JsonValueKind.Object &&
-                        root.TryGetProperty("data", out var dataElement) &&
-                        dataElement.ValueKind == JsonValueKind.Object)
-                    {
-                        altDomains = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                        foreach (var property in dataElement.EnumerateObject())
-                        {
-                            if (property.Value.ValueKind == JsonValueKind.String)
-                            {
-                                var value = property.Value.GetString();
-                                if (!string.IsNullOrWhiteSpace(value))
-                                {
-                                    altDomains[property.Name] = value;
-                                }
-                            }
-                        }
-                    }
-                }
-                catch (JsonException)
-                {
-                }
-            }
+            // SDK parity spec §2: alt_domains maps a busy node to its backup (x: x entries are left out).
+            var altDomains = ParseConsumerBackupMap(consumingDomains.AltDomainsJson);
 
             var resolvedIps = new List<string>();
             foreach (var domain in consumingDomains.Domains)
@@ -5640,7 +5649,10 @@ namespace MediaSFU.Unity
             {
                 while (!cancellationToken.IsCancellationRequested && session.Socket.State == WebSocketState.Open)
                 {
-                    var packet = await ReceiveNextTextPacketAsync(session.Socket, cancellationToken).ConfigureAwait(false);
+                    // Packets that arrived with connection-success are handled first.
+                    var packet = session.EarlyPackets != null && session.EarlyPackets.Count > 0
+                        ? session.EarlyPackets.Dequeue()
+                        : await ReceiveNextTextPacketAsync(session.Socket, cancellationToken).ConfigureAwait(false);
                     if (string.IsNullOrWhiteSpace(packet))
                     {
                         continue;
@@ -5670,11 +5682,16 @@ namespace MediaSFU.Unity
                     {
                         try
                         {
+                            t_dispatchingSession = session;
                             DispatchSocketEvent(ParseSocketEventPacket(packet.Substring(2)));
                         }
                         catch (Exception error)
                         {
                             PublishError("SocketEvent", error.Message, packet);
+                        }
+                        finally
+                        {
+                            t_dispatchingSession = null;
                         }
 
                         continue;
@@ -5687,7 +5704,11 @@ namespace MediaSFU.Unity
 
                     if (packet.StartsWith("44", StringComparison.Ordinal))
                     {
-                        PublishError("SocketTransport", "Socket.IO transport returned an error packet.", packet);
+                        if (!WasSessionReplaced())
+                        {
+                            PublishError("SocketTransport", "Socket.IO transport returned an error packet.", packet);
+                        }
+
                         FailPendingSocketAcks(new InvalidOperationException($"Socket.IO transport error: {packet}"));
                     }
                 }
@@ -5697,7 +5718,7 @@ namespace MediaSFU.Unity
             }
             catch (Exception error)
             {
-                if (ReferenceEquals(_socketTransportSession, session) && !_disposed)
+                if (ReferenceEquals(_socketTransportSession, session) && !_disposed && !WasSessionReplaced())
                 {
                     PublishError("SocketTransport", error.Message, error.ToString());
                     SetConnectionState(MediaSfuConnectionState.Failed);
@@ -5747,7 +5768,27 @@ namespace MediaSFU.Unity
                 _lastConsumeSocketOutboundPacket = packetPreview;
             }
 
-            Console.WriteLine("MediaSfu " + summary + " :: " + packetPreview);
+            WriteLog("MediaSfu " + summary + " :: " + packetPreview);
+        }
+
+        // Every diagnostic line goes through here: to MediaSfuClientOptions.Log when set, otherwise to Console as before.
+        internal void WriteLog(string line)
+        {
+            var sink = Options?.Log;
+            if (sink == null)
+            {
+                Console.WriteLine(line);
+                return;
+            }
+
+            try
+            {
+                sink(line);
+            }
+            catch (Exception)
+            {
+                // A failing log receiver must not break the call it is logging.
+            }
         }
 
         internal static string RedactSocketPacketPreview(string packetPreview)
@@ -6042,7 +6083,11 @@ namespace MediaSFU.Unity
 
             var roomValidation = new MediaSfuRoomValidation
             {
-                HasRtpCapabilities = TryGetNestedElement(root, "rtpCapabilities", "rtpCapabilities_") != null,
+                HasRtpCapabilities = TryGetNestedElement(root, "rtpCapabilities", "rtpCapabilities_")?.ValueKind == JsonValueKind.Object,
+                SessionSeq = TryGetLong(root, "sessionSeq"),
+                SupportsSessionReplace = TryGetBool(root, "supportsSessionReplace") ?? false,
+                SessionReplaced = TryGetBool(root, "sessionReplaced") == true ||
+                                  string.Equals(TryGetString(root, "reason"), "session-replaced", StringComparison.Ordinal),
                 RtpCapabilitiesJson = TryGetNestedElement(root, "rtpCapabilities", "rtpCapabilities_")?.GetRawText() ?? string.Empty,
                 SecureCode = TryGetString(root, "secureCode") ?? string.Empty,
                 RecordOnly = TryGetBool(root, "recordOnly") ?? false,
@@ -6410,6 +6455,9 @@ namespace MediaSFU.Unity
                     break;
                 case "producer-media-closed":
                     HandleSocketProducerMediaClosed(socketEvent.PayloadJson);
+                    break;
+                default:
+                    DispatchProtocolSocketEvent(socketEvent);
                     break;
             }
         }
@@ -6851,21 +6899,48 @@ namespace MediaSFU.Unity
             var isHostRoomUpdate = TryGetBool(root, "forHost") == true;
             var newHostRoom = TryGetInt(root, "newRoom");
             var breakoutStatus = TryGetString(root, "status") ?? string.Empty;
+            var isEnded = string.Equals(breakoutStatus, "ended", StringComparison.OrdinalIgnoreCase);
+            var endReason = TryGetString(root, "endReason") ?? string.Empty;
+            var hostBreakoutRoom = TryGetInt(root, "hostBreakoutRoom");
+            var timerUpdate = BreakoutTimerUpdate.From(root);
 
             if (isHostRoomUpdate)
             {
-                if (!newHostRoom.HasValue)
+                if (newHostRoom.HasValue)
                 {
-                    return;
+                    UpdateCurrentRoomState(
+                        nextRoom =>
+                        {
+                            var breakout = nextRoom.Breakout ?? (nextRoom.Breakout = new MediaSfuBreakoutState());
+                            breakout.HostNewRoom = newHostRoom.Value;
+                            breakout.HostBreakoutRoom = newHostRoom.Value;
+                        });
                 }
 
+                ApplyBreakoutTimer(timerUpdate, isEnded, endReason);
+                return;
+            }
+
+            if (TryGetBool(root, "timerOnly") == true)
+            {
+                ApplyBreakoutTimer(timerUpdate, isEnded, endReason);
+                return;
+            }
+
+            ApplyBreakoutTimer(timerUpdate, isEnded, endReason);
+
+            // The server's record of the host's room (a reconnecting host gets it back).
+            if (string.Equals(_lastLocalIsLevel, "2", StringComparison.OrdinalIgnoreCase) &&
+                hostBreakoutRoom.HasValue &&
+                !isEnded)
+            {
                 UpdateCurrentRoomState(
                     nextRoom =>
                     {
                         var breakout = nextRoom.Breakout ?? (nextRoom.Breakout = new MediaSfuBreakoutState());
-                        breakout.HostNewRoom = newHostRoom.Value;
+                        breakout.HostBreakoutRoom = hostBreakoutRoom.Value;
+                        breakout.HostNewRoom = hostBreakoutRoom.Value;
                     });
-                return;
             }
 
             var hasBreakoutRooms = root.TryGetProperty("breakoutRooms", out var breakoutRoomsElement) &&
@@ -6939,10 +7014,15 @@ namespace MediaSFU.Unity
                     {
                         breakout.Started = true;
                         breakout.Ended = false;
+                        breakout.EndReason = string.Empty;
                     }
-                    else if (string.Equals(breakoutStatus, "ended", StringComparison.OrdinalIgnoreCase))
+                    else if (isEnded)
                     {
                         breakout.Ended = true;
+                        breakout.EndReason = endReason;
+                        breakout.EndsAtEpochMs = null;
+                        breakout.TimerSeconds = null;
+                        breakout.HostBreakoutRoom = -1;
                     }
                 });
         }
@@ -7202,7 +7282,7 @@ namespace MediaSFU.Unity
             MessageReceived?.Invoke(chatMessage);
         }
 
-        private void HandleSocketRemoteProducerAvailable(string payloadJson, bool isPipeProducer)
+        private void HandleSocketRemoteProducerAvailable(string payloadJson, bool isPipeProducer, bool backupDelayDone = false)
         {
             if (string.IsNullOrWhiteSpace(payloadJson) || payloadJson == "null")
             {
@@ -7237,6 +7317,36 @@ namespace MediaSFU.Unity
             {
                 TryMarkScreenProducerHint(producerId);
                 ApplyScreenProducerHint(producerId);
+            }
+
+            // A screen share's sound (spec §1) is remembered so it never counts as the sharer's microphone.
+            IsScreenAudioProducer(producerId, TryGetString(root, "mediaTag") ?? string.Empty);
+
+            if (isPipeProducer && !backupDelayDone)
+            {
+                // Spec §2: a busy node's announcement waits 1.5 s when its backup is connected, so the backup's own
+                // announcement of the same producer wins the de-duplication below.
+                var translationMeta = TryGetNestedElement(root, "translationMeta");
+                var isTranslation = translationMeta.HasValue && translationMeta.Value.ValueKind == JsonValueKind.Object;
+                var delayMs = ResolveConsumerBackupDelayMs(isTranslation);
+                if (delayMs > 0)
+                {
+                    var heldPayload = payloadJson;
+                    _ = Task.Delay(delayMs).ContinueWith(
+                        _ =>
+                        {
+                            try
+                            {
+                                HandleSocketRemoteProducerAvailable(heldPayload, true, backupDelayDone: true);
+                            }
+                            catch (Exception error)
+                            {
+                                PublishError("SocketEvent", error.Message, heldPayload);
+                            }
+                        },
+                        TaskScheduler.Default);
+                    return;
+                }
             }
 
             if (!TryMarkKnownRemoteProducer(producerId))
@@ -7276,6 +7386,7 @@ namespace MediaSFU.Unity
             }
 
             ForgetScreenProducerHint(remoteProducerId);
+            ForgetScreenAudioProducer(remoteProducerId);
             ForgetKnownRemoteProducer(remoteProducerId);
 
             PublishRemoteProducerClosed(
@@ -7314,7 +7425,7 @@ namespace MediaSFU.Unity
                 }
             }
 
-            Console.WriteLine(
+            WriteLog(
                 "MediaSfu remote producer available producerId=" + remoteProducer.ProducerId +
                 " kind=" + kind +
                 " name=" + participantName +
@@ -7396,7 +7507,7 @@ namespace MediaSFU.Unity
             var isRoomStateReconciliationProducer = IsRoomStateReconciliationRemoteProducer(remoteProducer);
             try
             {
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu receive dispatch start producerId=" + (remoteProducer?.ProducerId ?? string.Empty) +
                     " isPipeProducer=" + (remoteProducer?.IsPipeProducer ?? false));
 
@@ -7406,7 +7517,7 @@ namespace MediaSFU.Unity
                         BuildRemoteMediaRequest(remoteProducer))
                     .ConfigureAwait(false);
 
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu receive dispatch result producerId=" + (remoteProducer?.ProducerId ?? string.Empty) +
                     " success=" + (result?.Success ?? false) +
                     " status=" + (result?.Status.ToString() ?? string.Empty) +
@@ -7504,12 +7615,19 @@ namespace MediaSFU.Unity
                     rawKind = consumedKind;
                 }
 
+                var participantName = TryGetString(root, "name", "participantName", "userName", "displayName") ?? string.Empty;
+                if (IsScreenAudioProducer(producerId, TryGetString(root, "mediaTag") ?? string.Empty))
+                {
+                    // Plays as audio; leaves the sharer's microphone state alone.
+                    PublishScreenAudioTrackAdded(producerId, participantName);
+                    return;
+                }
+
                 if (string.IsNullOrWhiteSpace(rawKind))
                 {
                     return;
                 }
 
-                var participantName = TryGetString(root, "name", "participantName", "userName", "displayName") ?? string.Empty;
                 var effectiveKind = ResolveRemoteProducerEffectiveKind(rawKind, producerId, participantName);
                 if (!string.IsNullOrWhiteSpace(participantName))
                 {
@@ -7736,16 +7854,15 @@ namespace MediaSFU.Unity
                 return;
             }
 
-            var altDomainsElement = TryGetNestedElement(root, "altDomains");
-            var hasAltDomains = altDomainsElement.HasValue &&
-                                altDomainsElement.Value.ValueKind == JsonValueKind.Object &&
-                                altDomainsElement.Value.EnumerateObject().MoveNext();
-            var altDomainsJson = altDomainsElement.HasValue
+            // The wire key is alt_domains (altDomains kept for older builds).
+            var altDomainsElement = TryGetNestedElement(root, "alt_domains", "altDomains");
+            var altDomainsJson = altDomainsElement.HasValue && altDomainsElement.Value.ValueKind == JsonValueKind.Object
                 ? altDomainsElement.Value.GetRawText()
                 : string.Empty;
+            var hasAltDomains = ParseConsumerBackupMap(altDomainsJson).Count > 0;
             var domains = ParseStringList(domainsElement);
 
-            Console.WriteLine(
+            WriteLog(
                 "MediaSfu updateConsumingDomains domains=" + string.Join(",", domains) +
                 " altDomains=" + altDomainsJson);
 
@@ -8066,6 +8183,7 @@ namespace MediaSFU.Unity
 
             PublishParticipantDiffs(previousRoom.Participants, CurrentRoom.Participants);
             ReconcileRemoteProducerState(previousRoom.Participants, CurrentRoom.Participants);
+            PublishProtocolRoomDiffs(previousRoom, CurrentRoom);
         }
 
         private void ReconcileRemoteProducerState(
@@ -8137,7 +8255,7 @@ namespace MediaSFU.Unity
                 !string.Equals(previousProducerId, nextProducerId, StringComparison.OrdinalIgnoreCase))
             {
                 var isLevel = ResolveParticipantIsLevel(participant);
-                Console.WriteLine(
+                WriteLog(
                     "MediaSfu room-state audio producer observed via participant audioID without consume dispatch producerId=" +
                     nextProducerId +
                     " participant=" + (participant.DisplayName ?? string.Empty) +
@@ -8497,6 +8615,7 @@ namespace MediaSFU.Unity
                    left.DeferScreenReceived == right.DeferScreenReceived &&
                    AreConsumingDomainsEquivalent(left.ConsumingDomains, right.ConsumingDomains) &&
                    AreWhiteboardStatesEquivalent(left.Whiteboard, right.Whiteboard) &&
+                   ArePanelistStatesEquivalent(left, right) &&
                    AreParticipantListsEquivalent(left.Participants, right.Participants) &&
                    AreRoomRequestListsEquivalent(left.PendingRequests, right.PendingRequests) &&
                    AreWaitingRoomParticipantListsEquivalent(left.WaitingRoomParticipants, right.WaitingRoomParticipants) &&
@@ -8870,6 +8989,10 @@ namespace MediaSFU.Unity
             return left.Started == right.Started &&
                    left.Ended == right.Ended &&
                    left.HostNewRoom == right.HostNewRoom &&
+                   left.HostBreakoutRoom == right.HostBreakoutRoom &&
+                   left.EndsAtEpochMs == right.EndsAtEpochMs &&
+                   left.TimerSeconds == right.TimerSeconds &&
+                   string.Equals(left.EndReason, right.EndReason, StringComparison.Ordinal) &&
                    string.Equals(left.Status, right.Status, StringComparison.OrdinalIgnoreCase) &&
                    AreBreakoutRoomListsEquivalent(left.Rooms, right.Rooms);
         }
@@ -9195,7 +9318,8 @@ namespace MediaSFU.Unity
                                      left.ScreenOn == right.ScreenOn &&
                                      string.Equals(left.AudioTrackId, right.AudioTrackId, StringComparison.OrdinalIgnoreCase) &&
                                      string.Equals(left.VideoTrackId, right.VideoTrackId, StringComparison.OrdinalIgnoreCase) &&
-                                     string.Equals(left.ScreenTrackId, right.ScreenTrackId, StringComparison.OrdinalIgnoreCase);
+                                     string.Equals(left.ScreenTrackId, right.ScreenTrackId, StringComparison.OrdinalIgnoreCase) &&
+                                     string.Equals(left.ScreenAudioTrackId, right.ScreenAudioTrackId, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool AreRoomRequestListsEquivalent(
@@ -10097,7 +10221,8 @@ namespace MediaSFU.Unity
                 AudioTrackId = TryGetString(element, "audioID") ?? string.Empty,
                 VideoTrackId = TryGetString(element, "videoID") ?? string.Empty,
                 ScreenOn = TryGetBool(element, "ScreenOn", "screenOn") ?? !string.IsNullOrWhiteSpace(TryGetString(element, "ScreenID", "screenID")),
-                ScreenTrackId = TryGetString(element, "ScreenID", "screenID") ?? string.Empty
+                ScreenTrackId = TryGetString(element, "ScreenID", "screenID") ?? string.Empty,
+                ScreenAudioTrackId = TryGetString(element, "ScreenAudioID", "screenAudioID") ?? string.Empty
             };
         }
 
@@ -11181,7 +11306,11 @@ namespace MediaSFU.Unity
                 Started = breakout.Started,
                 Ended = breakout.Ended,
                 HostNewRoom = breakout.HostNewRoom,
-                Status = breakout.Status
+                Status = breakout.Status,
+                EndsAtEpochMs = breakout.EndsAtEpochMs,
+                TimerSeconds = breakout.TimerSeconds,
+                EndReason = breakout.EndReason,
+                HostBreakoutRoom = breakout.HostBreakoutRoom
             };
 
             if (breakout.Rooms != null)
@@ -11222,7 +11351,8 @@ namespace MediaSFU.Unity
                 ScreenOn = participant.ScreenOn,
                 AudioTrackId = participant.AudioTrackId,
                 VideoTrackId = participant.VideoTrackId,
-                ScreenTrackId = participant.ScreenTrackId
+                ScreenTrackId = participant.ScreenTrackId,
+                ScreenAudioTrackId = participant.ScreenAudioTrackId
             };
         }
 
@@ -11527,6 +11657,7 @@ namespace MediaSFU.Unity
                 }
             }
 
+            CopyProtocolRoomFields(room, clonedRoom);
             return clonedRoom;
         }
 
@@ -12262,6 +12393,7 @@ namespace MediaSFU.Unity
         private void SetCurrentRoom(MediaSfuRoom nextRoom)
         {
             CloseSocketTransportSynchronously(markDisconnected: false);
+            ResetProtocolStateForRoom();
             var previousRoom = CurrentRoom;
             CurrentRoom = nextRoom;
             LastSocketConnectionPlan = null;
@@ -12317,6 +12449,12 @@ namespace MediaSFU.Unity
 
             // turn-relay-v1: 1 once the blocked-network message was shown for this socket.
             public int NetworkBlockedNoticeShown;
+
+            // Packets that arrived before connection-success, for the receive loop.
+            public Queue<string> EarlyPackets { get; set; }
+
+            // The consume node this socket serves (consumer backup preference); empty for the room socket.
+            public string RemoteNode { get; set; } = string.Empty;
         }
 
         private sealed class SocketPacketMetadata

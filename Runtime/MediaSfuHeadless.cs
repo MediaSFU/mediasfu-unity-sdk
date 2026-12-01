@@ -53,7 +53,8 @@ namespace MediaSFU.Unity
             string participantName,
             MediaSfuTrackKind kind,
             bool isRemote,
-            bool isMuted)
+            bool isMuted,
+            string mediaTag = "")
         {
             TrackId = trackId ?? string.Empty;
             ParticipantId = participantId ?? string.Empty;
@@ -61,6 +62,7 @@ namespace MediaSFU.Unity
             Kind = kind;
             IsRemote = isRemote;
             IsMuted = isMuted;
+            MediaTag = mediaTag ?? string.Empty;
         }
 
         public string TrackId { get; }
@@ -69,6 +71,11 @@ namespace MediaSFU.Unity
         public MediaSfuTrackKind Kind { get; }
         public bool IsRemote { get; }
         public bool IsMuted { get; }
+
+        /// <summary><c>screen-audio</c> for a screen share's sound (never the participant's microphone); else empty.</summary>
+        public string MediaTag { get; }
+
+        public bool IsScreenAudio => string.Equals(MediaTag, "screen-audio", StringComparison.OrdinalIgnoreCase);
 
         internal static MediaSfuHeadlessTrack Copy(MediaSfuHeadlessTrack track)
         {
@@ -80,7 +87,8 @@ namespace MediaSFU.Unity
                     track.ParticipantName,
                     track.Kind,
                     track.IsRemote,
-                    track.IsMuted);
+                    track.IsMuted,
+                    track.MediaTag);
         }
     }
 
@@ -119,6 +127,7 @@ namespace MediaSFU.Unity
             AudioTrackId = participant?.AudioTrackId ?? string.Empty;
             VideoTrackId = participant?.VideoTrackId ?? string.Empty;
             ScreenTrackId = participant?.ScreenTrackId ?? string.Empty;
+            ScreenAudioTrackId = participant?.ScreenAudioTrackId ?? string.Empty;
         }
 
         public string ParticipantId { get; }
@@ -131,6 +140,7 @@ namespace MediaSFU.Unity
         public string AudioTrackId { get; }
         public string VideoTrackId { get; }
         public string ScreenTrackId { get; }
+        public string ScreenAudioTrackId { get; }
     }
 
     public sealed class MediaSfuHeadlessPoll
@@ -227,6 +237,28 @@ namespace MediaSFU.Unity
         public MediaSfuHeadlessCapabilities Capabilities { get; }
         public IReadOnlyList<MediaSfuHeadlessTrack> MediaTracks { get; }
 
+        /// <summary>The loudest remote participant (from reported audio levels), or empty.</summary>
+        public string ActiveSpeakerName { get; private set; } = string.Empty;
+
+        /// <summary>True when a newer connection of this participant took over in the last 15 s.</summary>
+        public bool SessionReplaced { get; private set; }
+
+        /// <summary>The pending microphone, camera, screen share and chat requests.</summary>
+        public IReadOnlyList<MediaSfuRoomRequest> PendingRequests { get; private set; } = Array.Empty<MediaSfuRoomRequest>();
+
+        /// <summary>Webinar panelists.</summary>
+        public IReadOnlyList<MediaSfuPanelist> Panelists { get; private set; } = Array.Empty<MediaSfuPanelist>();
+
+        public bool PanelistsFocused { get; private set; }
+
+        /// <summary>The breakout deadline on this device's clock (Unix ms); null without a timer.</summary>
+        public long? BreakoutEndsAtEpochMs { get; private set; }
+
+        public int? BreakoutTimerSeconds { get; private set; }
+
+        /// <summary><c>host</c> or <c>timer</c> once breakouts ended; empty otherwise.</summary>
+        public string BreakoutEndReason { get; private set; } = string.Empty;
+
         /// <summary>Every active audio track, including audio for participants rendered on video tiles.</summary>
         public IReadOnlyList<MediaSfuHeadlessTrack> AllAudioTracks
         {
@@ -250,7 +282,9 @@ namespace MediaSFU.Unity
             MediaSfuRoom room,
             bool roomValidated,
             MediaSfuHeadlessCapabilities capabilities = null,
-            IEnumerable<MediaSfuHeadlessTrack> mediaTracks = null)
+            IEnumerable<MediaSfuHeadlessTrack> mediaTracks = null,
+            string activeSpeakerName = "",
+            bool sessionReplaced = false)
         {
             var participantCopies = new List<MediaSfuHeadlessParticipant>();
             foreach (var participant in room?.Participants ?? new List<MediaSfuParticipant>())
@@ -295,7 +329,24 @@ namespace MediaSFU.Unity
                 }
             }
 
-            return new MediaSfuHeadlessSnapshot(
+            var requestCopies = new List<MediaSfuRoomRequest>();
+            foreach (var request in room?.PendingRequests ?? new List<MediaSfuRoomRequest>())
+            {
+                if (request != null)
+                {
+                    requestCopies.Add(
+                        new MediaSfuRoomRequest
+                        {
+                            RequestId = request.RequestId,
+                            Icon = request.Icon,
+                            DisplayName = request.DisplayName,
+                            UserName = request.UserName,
+                            RawPayload = request.RawPayload
+                        });
+                }
+            }
+
+            var snapshot = new MediaSfuHeadlessSnapshot(
                 new MediaSfuHeadlessReadiness(connectionState, room != null, roomValidated, mediaReady),
                 room?.RoomName ?? string.Empty,
                 new ReadOnlyCollection<MediaSfuHeadlessParticipant>(participantCopies),
@@ -317,6 +368,15 @@ namespace MediaSFU.Unity
                 room?.ChatSetting ?? string.Empty,
                 capabilities ?? new MediaSfuHeadlessCapabilities(),
                 new ReadOnlyCollection<MediaSfuHeadlessTrack>(trackCopies));
+            snapshot.ActiveSpeakerName = activeSpeakerName ?? string.Empty;
+            snapshot.SessionReplaced = sessionReplaced;
+            snapshot.PendingRequests = new ReadOnlyCollection<MediaSfuRoomRequest>(requestCopies);
+            snapshot.Panelists = new ReadOnlyCollection<MediaSfuPanelist>(MediaSfuClient.ClonePanelists(room?.Panelists));
+            snapshot.PanelistsFocused = room?.PanelistsFocused == true;
+            snapshot.BreakoutEndsAtEpochMs = room?.Breakout?.EndsAtEpochMs;
+            snapshot.BreakoutTimerSeconds = room?.Breakout?.TimerSeconds;
+            snapshot.BreakoutEndReason = room?.Breakout?.EndReason ?? string.Empty;
+            return snapshot;
         }
     }
 
@@ -353,8 +413,86 @@ namespace MediaSFU.Unity
                 _client.CurrentRoom,
                 validated,
                 Capabilities,
-                CopyTracks());
+                CopyTracks(),
+                _client.ActiveSpeakerName,
+                _client.WasSessionReplaced());
         }
+
+        /// <summary>A newer connection of this participant took over; offer "Use this one" (<see cref="UseThisOneAsync"/>).</summary>
+        public event Action<MediaSfuSessionReplacedEvent> SessionReplaced
+        {
+            add => _client.SessionReplaced += value;
+            remove => _client.SessionReplaced -= value;
+        }
+
+        public event Action<MediaSfuBreakoutTimerEvent> BreakoutTimerChanged
+        {
+            add => _client.BreakoutTimerChanged += value;
+            remove => _client.BreakoutTimerChanged -= value;
+        }
+
+        public event Action<MediaSfuPanelistsEvent> PanelistsChanged
+        {
+            add => _client.PanelistsChanged += value;
+            remove => _client.PanelistsChanged -= value;
+        }
+
+        public event Action<MediaSfuPanelistNoticeEvent> PanelistNotice
+        {
+            add => _client.PanelistNotice += value;
+            remove => _client.PanelistNotice -= value;
+        }
+
+        public event Action<IReadOnlyList<MediaSfuAudioLevel>> AudioLevelsChanged
+        {
+            add => _client.AudioLevelsChanged += value;
+            remove => _client.AudioLevelsChanged -= value;
+        }
+
+        public event Action<MediaSfuActiveSpeakerEvent> ActiveSpeakerChanged
+        {
+            add => _client.ActiveSpeakerChanged += value;
+            remove => _client.ActiveSpeakerChanged -= value;
+        }
+
+        public event Action<MediaSfuRoomRequestsChangedEvent> RoomRequestsChanged
+        {
+            add => _client.RoomRequestsChanged += value;
+            remove => _client.RoomRequestsChanged -= value;
+        }
+
+        public event Action<MediaSfuWaitingRoomChangedEvent> WaitingRoomChanged
+        {
+            add => _client.WaitingRoomChanged += value;
+            remove => _client.WaitingRoomChanged -= value;
+        }
+
+        public Task<MediaSfuOperationResult<bool>> UseThisOneAsync(CancellationToken cancellationToken = default)
+            => _client.UseThisOneAsync(cancellationToken);
+
+        public Task<MediaSfuOperationResult<bool>> UpdateBreakoutTimerAsync(MediaSfuBreakoutTimerRequest request, CancellationToken cancellationToken = default)
+            => _client.UpdateBreakoutTimerAsync(request, cancellationToken);
+
+        public Task<MediaSfuOperationResult<bool>> UpdatePanelistsAsync(IEnumerable<MediaSfuPanelist> panelists, CancellationToken cancellationToken = default)
+            => _client.UpdatePanelistsAsync(panelists, cancellationToken);
+
+        public Task<MediaSfuOperationResult<bool>> AddPanelistAsync(MediaSfuPanelist participant, int maxPanelists = MediaSfuClient.DefaultMaxPanelists, CancellationToken cancellationToken = default)
+            => _client.AddPanelistAsync(participant, maxPanelists, cancellationToken);
+
+        public Task<MediaSfuOperationResult<bool>> RemovePanelistAsync(MediaSfuPanelist participant, CancellationToken cancellationToken = default)
+            => _client.RemovePanelistAsync(participant, cancellationToken);
+
+        public Task<MediaSfuOperationResult<bool>> FocusPanelistsAsync(bool muteOthersMic = false, bool muteOthersCamera = false, CancellationToken cancellationToken = default)
+            => _client.FocusPanelistsAsync(muteOthersMic, muteOthersCamera, cancellationToken);
+
+        public Task<MediaSfuOperationResult<bool>> UnfocusPanelistsAsync(CancellationToken cancellationToken = default)
+            => _client.UnfocusPanelistsAsync(cancellationToken);
+
+        public void ReportAudioLevel(string producerId, float level)
+            => _client.ReportAudioLevel(producerId, level);
+
+        public IDisposable StartAudioLevelMonitor(Func<string, string> statsJsonForProducer, int intervalMs = 1000)
+            => _client.StartAudioLevelMonitor(statsJsonForProducer, intervalMs);
 
         /// <summary>
         /// Resolves participant media by membership id first, display name second, and TrackId
@@ -530,7 +668,8 @@ namespace MediaSFU.Unity
                     participantName,
                     track.Kind,
                     track.IsRemote,
-                    track.IsMuted);
+                    track.IsMuted,
+                    track.MediaTag);
             }
         }
 
@@ -565,10 +704,15 @@ namespace MediaSFU.Unity
                 AddParticipantTrack(participant, participant?.AudioTrackId, MediaSfuTrackKind.Audio);
                 AddParticipantTrack(participant, participant?.VideoTrackId, MediaSfuTrackKind.Video);
                 AddParticipantTrack(participant, participant?.ScreenTrackId, MediaSfuTrackKind.Screen);
+                AddParticipantTrack(participant, participant?.ScreenAudioTrackId, MediaSfuTrackKind.Audio, "screen-audio");
             }
         }
 
-        private void AddParticipantTrack(MediaSfuParticipant participant, string trackId, MediaSfuTrackKind kind)
+        private void AddParticipantTrack(
+            MediaSfuParticipant participant,
+            string trackId,
+            MediaSfuTrackKind kind,
+            string mediaTag = "")
         {
             if (participant == null || string.IsNullOrWhiteSpace(trackId))
             {
@@ -583,7 +727,8 @@ namespace MediaSFU.Unity
                     participant.DisplayName,
                     kind,
                     !participant.IsLocal,
-                    kind == MediaSfuTrackKind.Audio && !participant.AudioOn);
+                    kind == MediaSfuTrackKind.Audio && string.IsNullOrEmpty(mediaTag) && !participant.AudioOn,
+                    mediaTag);
             }
         }
 

@@ -50,8 +50,8 @@ Real audio, video, screen capture, encoding, decoding, and playback come from th
 Install the packages through Unity Package Manager with Git URLs:
 
 ```text
-https://github.com/MediaSFU/mediasfu-mediasoup-client-unity.git#0.1.0-preview.2
-https://github.com/MediaSFU/mediasfu-unity-sdk.git#0.1.0-preview.3
+https://github.com/MediaSFU/mediasfu-mediasoup-client-unity.git#0.1.0-preview.3
+https://github.com/MediaSFU/mediasfu-unity-sdk.git#0.1.0-preview.4
 ```
 
 Then:

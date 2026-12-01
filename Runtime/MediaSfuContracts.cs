@@ -108,11 +108,34 @@ namespace MediaSFU.Unity
 
         public bool AutoReconnect { get; set; } = true;
 
-        public int SocketConnectTimeoutMs { get; set; } = 15000;
+        /// <summary>How long a media socket may take to reach <c>connection-success</c> (SDK parity spec §4: 12 s).</summary>
+        public int SocketConnectTimeoutMs { get; set; } = MediaSfuMediaSocketErrors.ConnectTimeoutMs;
 
         public int SocketAckTimeoutMs { get; set; } = 30000;
 
         public MediaSfuServerCertificateValidationCallback ServerCertificateValidationCallback { get; set; }
+
+        /// <summary>
+        /// Where room credentials are remembered for 24 hours, so a second join with the same name in the same room
+        /// re-admits the same participant (SDK parity spec §10). Defaults to a process-wide in-memory store; set your
+        /// own (for example over PlayerPrefs) to keep them across restarts, or null to turn this off.
+        /// </summary>
+        [NonSerialized]
+        private IMediaSfuKeyValueStore _rejoinCredentialStore = MediaSfuRejoinCredentials.DefaultStore;
+
+        public IMediaSfuKeyValueStore RejoinCredentialStore
+        {
+            get => _rejoinCredentialStore;
+            set => _rejoinCredentialStore = value;
+        }
+
+        /// <summary>
+        /// Optional receiver for the client's diagnostic log lines (signalling traces, consume and reconnect steps).
+        /// Null, the default, keeps writing them to Console as before. Engines whose Console output is not captured
+        /// (Godot, plain .NET hosts) can route the lines into their own log, filter them, or drop them.
+        /// </summary>
+        [field: NonSerialized]
+        public Action<string> Log { get; set; }
     }
 
     [Serializable]
@@ -185,6 +208,12 @@ namespace MediaSFU.Unity
         public string AdminPasscode { get; set; } = string.Empty;
 
         public string IsLevel { get; set; } = "0";
+
+        /// <summary>
+        /// A 64-hex room credential this user received earlier for the same room and name. Leave empty: the client
+        /// sends the remembered one from <see cref="MediaSfuClientOptions.RejoinCredentialStore"/> by itself.
+        /// </summary>
+        public string RejoinSecret { get; set; } = string.Empty;
     }
 
     [Serializable]
@@ -305,6 +334,9 @@ namespace MediaSFU.Unity
         public List<List<MediaSfuBreakoutParticipant>> Rooms { get; set; } = new List<List<MediaSfuBreakoutParticipant>>();
 
         public string NewParticipantAction { get; set; } = "autoAssignNewRoom";
+
+        /// <summary>Optional server timer for a start, 60 s to 8 h. The server ends the rooms when it runs out.</summary>
+        public int? DurationSeconds { get; set; }
     }
 
     [Serializable]
@@ -319,6 +351,18 @@ namespace MediaSFU.Unity
         public int HostNewRoom { get; set; } = -1;
 
         public string Status { get; set; } = string.Empty;
+
+        /// <summary>The server's deadline on this device's clock (Unix ms, skew-corrected); null without a timer.</summary>
+        public long? EndsAtEpochMs { get; set; }
+
+        /// <summary>The timer length the host set, in seconds; null without a timer.</summary>
+        public int? TimerSeconds { get; set; }
+
+        /// <summary>Why breakouts ended: <c>host</c> or <c>timer</c>; empty while they run.</summary>
+        public string EndReason { get; set; } = string.Empty;
+
+        /// <summary>The breakout room the host is in (-1: the main room).</summary>
+        public int HostBreakoutRoom { get; set; } = -1;
     }
 
     [Serializable]
@@ -490,6 +534,16 @@ namespace MediaSFU.Unity
 
         public MediaSfuWhiteboardState Whiteboard { get; set; } = new MediaSfuWhiteboardState();
 
+        /// <summary>Webinar panelists, as the server last sent them.</summary>
+        public List<MediaSfuPanelist> Panelists { get; set; } = new List<MediaSfuPanelist>();
+
+        /// <summary>True while the host focuses the webinar on its panelists.</summary>
+        public bool PanelistsFocused { get; set; }
+
+        public bool PanelistsMuteOthersMic { get; set; }
+
+        public bool PanelistsMuteOthersCamera { get; set; }
+
         public List<MediaSfuParticipant> Participants { get; set; } = new List<MediaSfuParticipant>();
     }
 
@@ -555,6 +609,15 @@ namespace MediaSFU.Unity
         public bool Suspended { get; set; }
 
         public bool NoAdmin { get; set; }
+
+        /// <summary>The controller's session sequence from the join ack (SDK parity spec §10); null on older servers.</summary>
+        public long? SessionSeq { get; set; }
+
+        /// <summary>True when the server announces <c>session-replaced</c> on takeovers.</summary>
+        public bool SupportsSessionReplace { get; set; }
+
+        /// <summary>True when the join was refused because a newer connection of this participant took over.</summary>
+        public bool SessionReplaced { get; set; }
 
         public string RawPayload { get; set; } = string.Empty;
     }
@@ -645,6 +708,9 @@ namespace MediaSFU.Unity
         public string VideoTrackId { get; set; } = string.Empty;
 
         public string ScreenTrackId { get; set; } = string.Empty;
+
+        /// <summary>The sharer's screen-audio producer id (roster <c>ScreenAudioID</c>); empty otherwise.</summary>
+        public string ScreenAudioTrackId { get; set; } = string.Empty;
     }
 
     [Serializable]
@@ -829,6 +895,9 @@ namespace MediaSFU.Unity
         public bool IsRemote { get; set; }
 
         public bool IsMuted { get; set; }
+
+        /// <summary><c>screen-audio</c> for a screen share's sound (an audio track that is never the microphone); else empty.</summary>
+        public string MediaTag { get; set; } = string.Empty;
     }
 
     [Serializable]
@@ -915,5 +984,11 @@ namespace MediaSFU.Unity
         public string Message { get; set; } = string.Empty;
 
         public string Detail { get; set; } = string.Empty;
+
+        /// <summary>Set when a media socket did not connect: phase, server reason, stage and whether to retry.</summary>
+        public MediaSfuMediaSocketConnectException MediaSocketError { get; set; }
+
+        /// <summary>A sentence to show the user, when the SDK has one (connection errors, takeovers).</summary>
+        public string UserMessage { get; set; } = string.Empty;
     }
 }
