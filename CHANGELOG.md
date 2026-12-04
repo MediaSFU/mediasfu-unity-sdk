@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Sign-language assistant on new rooms.** `MediaSfuCreateRoomRequest.SignAssist` takes `MediaSfuSignAssistOptions` (`Signers`, `Avatar`, `Voice`, `Required`; an empty `new MediaSfuSignAssistOptions()` reads the host's signing). `MediaSfuRoom.SignAssist` says whether the assistant is joining, with its per-minute rate, or why it could not come. It runs on MediaSFU Cloud rooms created with the account's API key and is paid from the account's sign credit.
+- **Refused requests keep the server's reason.** A failed `CreateRoomAsync` or `JoinRoomAsync` now has `Code` (for example `SIGN_CREDITS_REQUIRED` or `region-unavailable`) and `HttpStatus` on `MediaSfuOperationResult`, beside `Error` and `Detail` as before.
+- **Send new server fields and read the whole reply.** `MediaSfuCreateRoomRequest.Extra` and `MediaSfuJoinRoomRequest.Extra` (a `Dictionary<string, object>`) are sent as they are beside the typed fields, so a field MediaSFU adds later works without an SDK update. A typed field that is sent wins, and `Extra` can never set `action`, `userName`, `meetingID` or the credentials. `MediaSfuOperationResult.Raw` is the server's whole JSON reply (dictionaries and lists) on a create or join, on success and on refusal.
+
 ## 0.1.0-preview.4
 
 - Requires `com.mediasfu.mediasoup-client-unity` 0.1.0-preview.3. Its Windows bridge sends H264 through Windows, lets you choose the camera, microphone and speaker, hands out the local camera picture for a self view, and records the microphone when nobody else in the call sends audio.

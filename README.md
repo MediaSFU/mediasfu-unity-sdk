@@ -107,6 +107,47 @@ if (!connect.Success)
 }
 ```
 
+### Sign-language assistant (MediaSFU Cloud)
+
+Ask for MediaSFU's sign-language assistant when you create a room. It turns the listed signers' signing into captions
+(and into speech with `Voice = true`), and its avatar can sign what is spoken. It is paid per started minute from the
+account's sign credit.
+
+```csharp
+var created = await client.CreateRoomAsync(new MediaSfuCreateRoomRequest
+{
+    UserName = "host01",
+    SignAssist = new MediaSfuSignAssistOptions { Signers = new List<string> { "host01" }, Required = false }
+});
+if (!created.Success)
+{
+    UnityEngine.Debug.LogError($"{created.Code} ({created.HttpStatus}): {created.Error}"); // e.g. SIGN_CREDITS_REQUIRED (402)
+}
+else
+{
+    UnityEngine.Debug.Log(created.Value.SignAssist?.State); // joining or joined; refused (with Reason) when Required is false
+}
+```
+
+When MediaSFU adds a room field, you can use it the day it ships, with no SDK update: put it in `Extra`, and read new
+reply fields from `Raw`. The server still checks every field, so `Extra` is no way around a rule.
+
+```csharp
+var result = await client.CreateRoomAsync(new MediaSfuCreateRoomRequest
+{
+    UserName = "host01",
+    SignAssist = new MediaSfuSignAssistOptions { Signers = new List<string> { "host01" }, Avatar = true },
+    Extra = new Dictionary<string, object> { ["someNewField"] = true } // sent as is beside the typed fields
+});
+if (result.Raw != null && result.Raw.TryGetValue("someNewReplyField", out var value))
+{
+    UnityEngine.Debug.Log(value); // any reply field, typed or not; Raw is there on a refusal too, beside Code and HttpStatus
+}
+```
+
+`MediaSfuJoinRoomRequest.Extra` works the same way. `action`, `userName`, `meetingID` and the credentials can never be
+set from `Extra`, and prices and quality are not SDK options: MediaSFU sets them on the server.
+
 ## Headless room state and media resolution
 
 `MediaSfuHeadlessController` is the UI-independent integration surface for custom Unity scenes. It captures immutable room snapshots, exposes room actions, resolves participant tracks correctly through membership IDs and producer/track IDs, and returns **all** active audio tracks (including audio belonging to participants shown on video tiles).

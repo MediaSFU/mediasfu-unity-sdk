@@ -4311,18 +4311,20 @@ namespace MediaSFU.Unity
             {
                 using var response = await _httpClient.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
                 var bodyText = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                // The server's whole reply, as received (mediasfu-request-extra-v1).
+                var raw = TryParseRawReply(bodyText);
 
                 if (response.IsSuccessStatusCode)
                 {
                     var room = TryParseRoom(bodyText, localUserName, localIsLevel);
                     if (room != null)
                     {
-                        return MediaSfuOperationResult<MediaSfuRoom>.FromSuccess(room);
+                        return MediaSfuOperationResult<MediaSfuRoom>.FromSuccess(room).WithRaw(raw);
                     }
 
                     const string parseError = "Room operation succeeded, but the response payload could not be parsed.";
                     PublishError(operation, parseError, bodyText);
-                    return MediaSfuOperationResult<MediaSfuRoom>.FromFailure(parseError, bodyText);
+                    return MediaSfuOperationResult<MediaSfuRoom>.FromFailure(parseError, bodyText).WithRaw(raw);
                 }
 
                 var (error, detail) = ParseErrorResponse(bodyText, response.ReasonPhrase);
@@ -4333,12 +4335,17 @@ namespace MediaSFU.Unity
                     {
                         return MediaSfuOperationResult<MediaSfuRoom>.FromSuccess(
                             reused,
-                            "The name is already in this room; reused the credential stored for it.");
+                            "The name is already in this room; reused the credential stored for it.").WithRaw(raw);
                     }
                 }
 
                 PublishError(operation, error, detail);
-                return MediaSfuOperationResult<MediaSfuRoom>.FromFailure(error, detail);
+                // The server's code (for example 402 SIGN_CREDITS_REQUIRED) and the HTTP status reach the app.
+                return MediaSfuOperationResult<MediaSfuRoom>.FromFailure(
+                    error,
+                    detail,
+                    ParseErrorCode(bodyText),
+                    (int)response.StatusCode).WithRaw(raw);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -11899,7 +11906,126 @@ namespace MediaSFU.Unity
                 payload["supportMaxRoom"] = true;
             }
 
+            if (request.SignAssist != null)
+            {
+                payload["signAssist"] = BuildSignAssistValue(request.SignAssist);
+            }
+
+            return WithExtra(payload, request.Extra);
+        }
+
+        /// <summary>Keys <c>Extra</c> can never set: the request's own identity. Credentials travel in the header.</summary>
+        internal static readonly HashSet<string> ProtectedRequestKeys = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "action", "userName", "meetingID", "apiUserName", "apiKey", "extra"
+        };
+
+        /// <summary>The typed payload plus each <paramref name="extra"/> field it does not send (mediasfu-request-extra-v1).</summary>
+        internal static Dictionary<string, object> WithExtra(Dictionary<string, object> payload, IDictionary<string, object> extra)
+        {
+            if (extra == null)
+            {
+                return payload;
+            }
+
+            foreach (var pair in extra)
+            {
+                if (string.IsNullOrEmpty(pair.Key) || ProtectedRequestKeys.Contains(pair.Key))
+                {
+                    continue;
+                }
+
+                if (!payload.TryGetValue(pair.Key, out var current) || current == null)
+                {
+                    payload[pair.Key] = pair.Value;
+                }
+            }
+
             return payload;
+        }
+
+        /// <summary>The server's reply as a dictionary, or null when it is empty or not a JSON object.</summary>
+        internal static IReadOnlyDictionary<string, object> TryParseRawReply(string bodyText)
+        {
+            if (string.IsNullOrWhiteSpace(bodyText))
+            {
+                return null;
+            }
+
+            try
+            {
+                using var document = JsonDocument.Parse(bodyText);
+                return document.RootElement.ValueKind == JsonValueKind.Object
+                    ? ConvertJsonObjectElement(document.RootElement)
+                    : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>`true` when nothing is set (the creating user's signing), else only the fields that are set.</summary>
+        internal static object BuildSignAssistValue(MediaSfuSignAssistOptions options)
+        {
+            var value = new Dictionary<string, object>();
+            if (options.Signers != null)
+            {
+                value["signers"] = new List<string>(options.Signers);
+            }
+
+            if (options.Avatar.HasValue)
+            {
+                value["avatar"] = options.Avatar.Value;
+            }
+
+            if (options.Voice.HasValue)
+            {
+                value["voice"] = options.Voice.Value;
+            }
+
+            if (options.Required.HasValue)
+            {
+                value["required"] = options.Required.Value;
+            }
+
+            return value.Count == 0 ? (object)true : value;
+        }
+
+        internal static MediaSfuSignAssistResult TryParseSignAssist(JsonElement root)
+        {
+            if (!root.TryGetProperty("signAssist", out var block) || block.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var result = new MediaSfuSignAssistResult
+            {
+                State = TryGetString(block, "state") ?? string.Empty,
+                Member = TryGetString(block, "member") ?? string.Empty,
+                MaxMinutes = TryGetInt(block, "maxMinutes"),
+                Avatar = TryGetBool(block, "avatar"),
+                Voice = TryGetBool(block, "voice"),
+                Reason = TryGetString(block, "reason") ?? string.Empty
+            };
+            if (block.TryGetProperty("ratePerMinuteUsd", out var rate) && rate.ValueKind == JsonValueKind.Number &&
+                double.TryParse(rate.GetRawText(), NumberStyles.Float, CultureInfo.InvariantCulture, out var ratePerMinute))
+            {
+                result.RatePerMinuteUsd = ratePerMinute;
+            }
+
+            if (block.TryGetProperty("signers", out var signers) && signers.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var signer in signers.EnumerateArray())
+                {
+                    if (signer.ValueKind == JsonValueKind.String)
+                    {
+                        result.Signers.Add(signer.GetString());
+                    }
+                }
+            }
+
+            return result;
         }
 
         private static Dictionary<string, object> BuildJoinPayload(MediaSfuJoinRoomRequest request)
@@ -11913,7 +12039,7 @@ namespace MediaSFU.Unity
             };
 
             AddIfNotBlank(payload, "adminPasscode", request.AdminPasscode);
-            return payload;
+            return WithExtra(payload, request.Extra);
         }
 
         private static Dictionary<string, object> SerializeMeetingRoomParameters(MediaSfuMeetingRoomParameters value)
@@ -12086,6 +12212,7 @@ namespace MediaSFU.Unity
                     Link = TryGetString(root, "link") ?? string.Empty,
                     Secret = TryGetString(root, "secret") ?? string.Empty,
                     SecureCode = TryGetString(root, "secureCode") ?? string.Empty,
+                    SignAssist = TryParseSignAssist(root),
                     // A client behind your own backend may hold no API username; the web SDK then uses the room name.
                     ApiUserName = string.IsNullOrWhiteSpace(Options.Credentials?.ApiUserName)
                         ? roomName
@@ -12119,6 +12246,26 @@ namespace MediaSFU.Unity
             catch
             {
                 return null;
+            }
+        }
+
+        internal static string ParseErrorCode(string bodyText)
+        {
+            if (string.IsNullOrWhiteSpace(bodyText))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                using var document = JsonDocument.Parse(bodyText);
+                return document.RootElement.ValueKind == JsonValueKind.Object
+                    ? TryGetString(document.RootElement, "code") ?? string.Empty
+                    : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
             }
         }
 

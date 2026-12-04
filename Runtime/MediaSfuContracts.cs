@@ -196,6 +196,66 @@ namespace MediaSFU.Unity
         public bool SupportFlexRoom { get; set; }
 
         public bool SupportMaxRoom { get; set; }
+
+        /// <summary>
+        /// Ask for the sign-language assistant (MediaSFU Cloud, production API key). <c>new MediaSfuSignAssistOptions()</c>
+        /// reads the creating user's signing. Billed per started minute from the account's sign credit only. Without
+        /// enough credit the create fails with <see cref="MediaSfuOperationResult{T}.Code"/> <c>SIGN_CREDITS_REQUIRED</c>
+        /// unless <see cref="MediaSfuSignAssistOptions.Required"/> is false; then the room opens and
+        /// <see cref="MediaSfuRoom.SignAssist"/> says why the assistant did not come. Null: not asked.
+        /// </summary>
+        public MediaSfuSignAssistOptions SignAssist { get; set; }
+
+        /// <summary>
+        /// Fields to send beside the typed ones, for server fields this SDK does not type yet. A typed field that is sent
+        /// wins; <c>action</c>, <c>userName</c>, <c>meetingID</c> and the credentials can never be set here. The server
+        /// validates them. Null: none.
+        /// </summary>
+        public Dictionary<string, object> Extra { get; set; }
+    }
+
+    /// <summary>What a room create may ask of the sign-language assistant. Unset fields use the server's defaults.</summary>
+    [Serializable]
+    public sealed class MediaSfuSignAssistOptions
+    {
+        /// <summary>
+        /// Participant names (2-10 letters or digits, starting with a letter; at most 4) whose signing is read. Null:
+        /// the creating user. An empty list with the avatar on is avatar-only.
+        /// </summary>
+        public List<string> Signers { get; set; }
+
+        /// <summary>Show the signing avatar. Default true.</summary>
+        public bool? Avatar { get; set; }
+
+        /// <summary>Speak what the signers sign into the room. Needs at least one signer. Default false.</summary>
+        public bool? Voice { get; set; }
+
+        /// <summary>Refuse the whole create when the assistant cannot come. Default true.</summary>
+        public bool? Required { get; set; }
+    }
+
+    /// <summary>The <c>signAssist</c> block of a create answer. A refused assistant carries only State and Reason.</summary>
+    [Serializable]
+    public sealed class MediaSfuSignAssistResult
+    {
+        /// <summary>"joining", "joined", "ended" or "refused".</summary>
+        public string State { get; set; } = string.Empty;
+
+        public string Member { get; set; } = string.Empty;
+
+        /// <summary>Per started minute, in US dollars, from sign credit.</summary>
+        public double? RatePerMinuteUsd { get; set; }
+
+        public int? MaxMinutes { get; set; }
+
+        public bool? Avatar { get; set; }
+
+        public List<string> Signers { get; set; } = new List<string>();
+
+        public bool? Voice { get; set; }
+
+        /// <summary>Why the assistant did not come (State "refused"), for example <c>SIGN_CREDITS_REQUIRED</c>.</summary>
+        public string Reason { get; set; } = string.Empty;
     }
 
     [Serializable]
@@ -208,6 +268,9 @@ namespace MediaSFU.Unity
         public string AdminPasscode { get; set; } = string.Empty;
 
         public string IsLevel { get; set; } = "0";
+
+        /// <summary>Fields to send beside the typed ones (see <see cref="MediaSfuCreateRoomRequest.Extra"/>). Null: none.</summary>
+        public Dictionary<string, object> Extra { get; set; }
 
         /// <summary>
         /// A 64-hex room credential this user received earlier for the same room and name. Leave empty: the client
@@ -459,6 +522,9 @@ namespace MediaSFU.Unity
     public sealed class MediaSfuRoom
     {
         public string RoomName { get; set; } = string.Empty;
+
+        /// <summary>The sign-language assistant's state, when the create asked for it; otherwise null.</summary>
+        public MediaSfuSignAssistResult SignAssist { get; set; }
 
         public string PublicUrl { get; set; } = string.Empty;
 
@@ -903,13 +969,22 @@ namespace MediaSFU.Unity
     [Serializable]
     public sealed class MediaSfuOperationResult<T>
     {
-        private MediaSfuOperationResult(MediaSfuOperationStatus status, T value, string error, string detail)
+        private MediaSfuOperationResult(MediaSfuOperationStatus status, T value, string error, string detail,
+            string code = "", int? httpStatus = null)
         {
             Status = status;
             Value = value;
             Error = error;
             Detail = detail;
+            Code = code ?? string.Empty;
+            HttpStatus = httpStatus;
         }
+
+        /// <summary>The server's refusal code, when it sent one (for example <c>SIGN_CREDITS_REQUIRED</c>); else empty.</summary>
+        public string Code { get; }
+
+        /// <summary>The HTTP status of a refused request; null when no answer came.</summary>
+        public int? HttpStatus { get; }
 
         public MediaSfuOperationStatus Status { get; }
 
@@ -919,7 +994,20 @@ namespace MediaSFU.Unity
 
         public string Detail { get; }
 
+        /// <summary>
+        /// The server's whole JSON reply, as received, on success and on refusal: read reply fields this SDK does not
+        /// type yet. Objects are dictionaries, arrays are lists. Null when no JSON object came back.
+        /// </summary>
+        public IReadOnlyDictionary<string, object> Raw { get; private set; }
+
         public bool Success => Status == MediaSfuOperationStatus.Success;
+
+        /// <summary>The same result, carrying the server's reply as <see cref="Raw"/>.</summary>
+        internal MediaSfuOperationResult<T> WithRaw(IReadOnlyDictionary<string, object> raw)
+        {
+            Raw = raw;
+            return this;
+        }
 
         public static MediaSfuOperationResult<T> FromSuccess(T value)
         {
@@ -934,6 +1022,13 @@ namespace MediaSFU.Unity
         public static MediaSfuOperationResult<T> FromFailure(string error, string detail = "")
         {
             return new MediaSfuOperationResult<T>(MediaSfuOperationStatus.Failure, default(T), error ?? string.Empty, detail ?? string.Empty);
+        }
+
+        /// <summary>A refused request with the server's code and the HTTP status.</summary>
+        public static MediaSfuOperationResult<T> FromFailure(string error, string detail, string code, int? httpStatus)
+        {
+            return new MediaSfuOperationResult<T>(MediaSfuOperationStatus.Failure, default(T), error ?? string.Empty,
+                detail ?? string.Empty, code, httpStatus);
         }
 
         public static MediaSfuOperationResult<T> FromDeferredContract(string detail)
