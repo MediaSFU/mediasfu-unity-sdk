@@ -34,7 +34,7 @@ namespace MediaSFU.Unity.Samples
 
         [Header("Session")]
         [SerializeField] private string roomName = string.Empty;
-        [SerializeField] private string displayName = "player-one";
+        [SerializeField] private string displayName = "player1";
         [SerializeField] private bool joinAsHost;
         [SerializeField] private string adminPasscode = string.Empty;
         [SerializeField] private string chatMessage = "Hello from Unity";

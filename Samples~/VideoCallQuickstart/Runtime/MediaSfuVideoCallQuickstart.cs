@@ -25,7 +25,7 @@ namespace MediaSFU.Unity.Samples
 
         [Header("Call")]
         [SerializeField] private string roomName = string.Empty;
-        [SerializeField] private string displayName = "unityplayer";
+        [SerializeField] private string displayName = "player1";
         [SerializeField] private bool startWithCamera = true;
         [SerializeField] private bool startWithMicrophone = true;
 
@@ -557,7 +557,7 @@ namespace MediaSFU.Unity.Samples
                 }
             }
 
-            return builder.Length == 0 ? "unityplayer" : builder.ToString();
+            return builder.Length == 0 ? "player1" : builder.ToString();
         }
 
         // Optional player arguments, so a build can be pointed at a room without editing the scene:

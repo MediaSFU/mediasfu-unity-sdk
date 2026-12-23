@@ -40,6 +40,48 @@ Use this package when you want MediaSFU room orchestration in a Unity app, game,
 
 Real audio, video, screen capture, encoding, decoding, and playback come from the companion `com.mediasfu.mediasoup-client-unity` package.
 
+## Sign language in every conversation
+
+<a href="https://mediasfu.com/sign-language"><img align="right" width="220" src="https://mediasfu.com/images/usecases/sign-assist-signer-560.webp" alt="A woman signs hello to her camera"></a>
+
+Deaf and hearing people meet in the same room, each in their own language.
+
+- **Speech becomes signing.** A 3D avatar signs what people say, in American (ASL) or British Sign Language (BSL).
+- **Signing becomes captions and a voice (beta).** Someone signs ASL to an ordinary camera, one sign at a time for now. Everyone reads it, and can hear it, in English or over 90 other languages.
+- **One field on your server.** Your players' room doesn't change. The avatar arrives as one more person with video, the captions as a stream your server can read.
+
+```js
+// On your server, with your account's API key
+import { randomUUID } from 'node:crypto';
+
+const response = await fetch('https://mediasfu.com/v1/rooms/', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${process.env.MEDIASFU_API_USERNAME}:${process.env.MEDIASFU_API_KEY}`,
+    'Idempotency-Key': randomUUID(),
+  },
+  body: JSON.stringify({
+    action: 'create', userName: 'dana', duration: 60, capacity: 10, eventType: 'conference',
+    signAssist: {
+      signers: ['dana'],
+      avatar: true,
+      voice: true, // also speak what is signed
+      outputLanguage: 'es', // captions and voice from signing; English when left out
+    },
+  }),
+});
+const room = await response.json(); // room.signAssist.state is "joining" or "joined"
+```
+
+`signers` are the user names whose signing is read. For BSL, use `signLanguage: 'bfi'` with `signers: []`: the avatar signs
+what is said.
+
+In meetings from $0.06 a minute for the avatar alone. This example, with one person signing, the avatar and the voice, is
+$0.25 a minute. On any paid plan, and we turn it on for your account when you ask. [All prices](https://mediasfu.com/docs/usage/sign-assist-pricing/)
+
+**[See it](https://mediasfu.com/sign-language)** · **[API](https://mediasfu.com/sign-language-api)** · **[Guide](https://mediasfu.com/docs/usage/sign-assist/)** · **[Request access](https://mediasfu.com/support)**
+
 ## Package roles
 
 - `com.mediasfu.unity`: room orchestration, session state, and Unity-facing workflow.
@@ -58,17 +100,38 @@ Then:
 
 1. Add `com.mediasfu.mediasoup-client-unity`.
 2. Add `com.mediasfu.unity`.
-3. Use `MediaSfuClientOptions.BaseUrl` only when you are targeting a self-hosted or custom backend.
+
+The order matters: the second package asks for the first by version number, and Unity cannot fetch that from Git by itself.
+
+### First call, without code
+
+In **Package Manager > MediaSFU Unity SDK > Samples**, import **Video Call Quickstart**. Add **MediaSFU > Video Call
+Quickstart** to an empty GameObject, fill in the connection fields, and press Play on Windows. You can create or join a
+room, see everybody, mute and leave. Its [guide](Samples~/VideoCallQuickstart/README.md) explains each field.
+
+### Where it runs
+
+| Target | Today |
+| --- | --- |
+| Windows x64 | Everything in this package, in the Editor and in a player |
+| macOS | Apple silicon only |
+| iOS | The media plugin is included. Test on a device |
+| Android | Sound and sending. Remote video is not shown yet, and the app also needs MediaSFU's Android SDK |
+| Linux | Build the media plugin yourself |
+| WebGL | No media plugin. Use a MediaSFU web SDK |
 
 When you develop from source, add each package from disk and open its `package.json`.
 
 Cloud mode uses `https://mediasfu.com/v1/rooms` by default.
 
-For production apps, keep the MediaSFU API key on your server: proxy room creation and join from your backend, then return only the room response the Unity client needs. Supplying a key directly in a local Unity scene is convenient for local development or staging validation, but a shipped player is a client application and cannot keep that key secret. Explore request/response shapes in the [MediaSFU Sandbox](https://www.mediasfu.com/sandbox) and obtain API access from [MediaSFU](https://www.mediasfu.com/).
+For production apps, keep the MediaSFU API key on your server: set `MediaSfuClientOptions.BaseUrl` to your backend and leave the key empty. Your backend receives `POST /v1/rooms`, adds the key and returns MediaSFU's reply unchanged. Supplying a key directly in a local Unity scene is convenient for local development or staging validation, but a shipped player is a client application and cannot keep that key secret. Explore request/response shapes in the [MediaSFU Sandbox](https://www.mediasfu.com/sandbox) and obtain API access from [MediaSFU](https://www.mediasfu.com/).
 
-MediaSFU Open means **your own locally/self-hosted MediaSFU media server**. Set `ConnectionMode` and `LocalLink`/`BaseUrl` for that server; it is not another hosted MediaSFU Cloud tier.
+MediaSFU Open means **your own locally/self-hosted MediaSFU media server**. Set `ConnectionMode = MediaSfuConnectionMode.CommunityEdition` and `LocalLink` for that server; it is not another hosted MediaSFU Cloud tier.
 
 ## Quick start
+
+This joins a room and connects. Sound and picture need the [media bridge](#media-bridge) as well. Put it into an `async`
+method, for example `private async void Start()`:
 
 ```csharp
 using MediaSFU.Unity;
@@ -89,25 +152,30 @@ var join = await client.JoinRoomAsync(
     new MediaSfuJoinRoomRequest
     {
         MeetingId = "s12345678",
-        UserName = "player-one",
+        UserName = "player1", // 2 to 10 letters or digits, starting with a letter
         IsLevel = "0"
     }
 );
 
 if (!join.Success)
 {
-    UnityEngine.Debug.LogError(join.Detail);
+    UnityEngine.Debug.LogError($"{join.Error} {join.Detail}");
     return;
 }
 
 var connect = await client.ConnectMediaAsync();
 if (!connect.Success)
 {
-    UnityEngine.Debug.LogError(connect.Detail);
+    UnityEngine.Debug.LogError($"{connect.Error} {connect.Detail}");
 }
 ```
 
+SDK events can arrive on another thread than Unity's. Put what they bring into a queue, and touch your scene from
+`Update()`. To see the SDK's own log lines in the Console, set `Log = UnityEngine.Debug.Log` in `MediaSfuClientOptions`.
+
 ### Sign-language assistant (MediaSFU Cloud)
+
+In the release after `0.1.0-preview.4`.
 
 Ask for MediaSFU's sign-language assistant when you create a room. It turns the listed signers' signing into captions
 (and into speech with `Voice = true`), and its avatar can sign what is spoken. It is paid per started minute from the

@@ -134,7 +134,7 @@ var client = new MediaSfuClient(options);
 var join = await client.JoinRoomAsync(new MediaSfuJoinRoomRequest
 {
     MeetingId = "s12345678",
-    UserName = "player-one",
+    UserName = "player1",
     IsLevel = "0"
 });
 

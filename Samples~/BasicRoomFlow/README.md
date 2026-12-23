@@ -21,9 +21,9 @@ Use `Runtime/MediaSfuBasicRoomFlow.cs` on a GameObject to create or join a Media
 
 1. Add `MediaSfuBasicRoomFlow` to a GameObject.
 2. Add API username, API key, room name or meeting ID, and display name in the inspector.
-3. Leave `baseUrl` empty for MediaSFU Cloud, or set it to your self-hosted backend root.
+3. Leave `baseUrl` empty for MediaSFU Cloud, or set it to your own backend, which adds the API key.
 4. Install `com.mediasfu.mediasoup-client-unity` when testing real media.
-5. Attach the native plugin engine from the context menu or from scene code.
+5. Attach the native plugin engine from your own code: call `AttachNativePluginWebRtcEngine()`, for example from a button.
 6. On a target whose native bridge exposes remote-frame copying, add `MediaSfuNativePluginRemoteVideoView` to a renderer when you want remote video in the scene. The packaged Windows bridge exposes this ABI; Android remote-video texture rendering is not included in this preview.
 
 ## Minimal Join Flow
